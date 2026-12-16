@@ -9,6 +9,11 @@ import type {
 import { cleanProse } from '../engine/proseCleaner';
 import { generateInstantNarration } from '../engine/instantNarrator';
 
+export interface LoadProgressUpdate {
+  progress: number;
+  text: string;
+}
+
 export interface WebLlmModelSpec {
   id: Exclude<LocalAiModelId, 'none'>;
   label: string;
@@ -16,40 +21,50 @@ export interface WebLlmModelSpec {
   sizeEstimate: string;
   note: string;
   isQwen3: boolean;
+  backend: 'webgpu' | 'wasm';
 }
+
+export const WASM_FALLBACK_MODEL_ID = 'onnx-community/Qwen2.5-0.5B-Instruct' as const;
 
 export const WEBLLM_MODELS: WebLlmModelSpec[] = [
   {
     id: 'Llama-3.2-1B-Instruct-q4f16_1-MLC',
     label: 'Llama 3.2 1B Instruct',
-    badge: 'Fastest · Recommended for Phones',
+    badge: 'WebGPU · Fast on Desktop / Supported GPUs',
     sizeEstimate: '~700 MB',
     note: 'Crisp, fast on-device WebGPU prose narrator with minimal memory footprint.',
     isQwen3: false,
+    backend: 'webgpu',
   },
   {
     id: 'Qwen3-1.7B-q4f16_1-MLC',
     label: 'Qwen3 1.7B Instruct',
-    badge: 'Richer Prose',
+    badge: 'WebGPU · Richer Prose',
     sizeEstimate: '~1.1 GB',
     note: 'Richer tactile scene detail with thinking mode disabled for snappy turn latency.',
     isQwen3: true,
+    backend: 'webgpu',
+  },
+  {
+    id: WASM_FALLBACK_MODEL_ID,
+    label: 'Mobile Safe · Qwen2.5 0.5B (CPU/WASM)',
+    badge: 'Works Offline Without WebGPU',
+    sizeEstimate: '~350 MB',
+    note: 'Runs 100% offline on phone CPUs via WebAssembly when WebGPU is unavailable or unstable.',
+    isQwen3: false,
+    backend: 'wasm',
   },
 ];
 
-export interface LoadProgressUpdate {
-  progress: number; // 0..1
-  text: string;
-}
-
 export const WEBLLM_INFERENCE_CONFIG = {
   max_tokens: 190,
+  wasm_max_tokens: 145,
   temperature: 0.68,
   repetition_penalty: 1.12,
   timeoutMs: 12_000,
+  wasmTimeoutMs: 35_000,
 } as const;
 
-// Keep engine typed lightly so @mlc-ai/web-llm is dynamically imported only when invoked
 interface MinimalMlcEngine {
   chat: {
     completions: {
@@ -60,6 +75,11 @@ interface MinimalMlcEngine {
   };
   unload?: () => Promise<void>;
 }
+
+type WasmTextGenPipeline = (
+  messages: Array<{ role: string; content: string }>,
+  options?: Record<string, unknown>
+) => Promise<unknown>;
 
 function describeNpcWeaponPhysically(threatTag: NpcThreatTag, gear?: string): string {
   const firstItem = gear ? gear.split(',')[0].trim().toLowerCase() : '';
@@ -113,9 +133,6 @@ HARD RULES:
 - NEVER mention numbers, stats, dice, HP, clocks, parenthetical status tags like (clear)/(guarded)/(locked), or JSON.
 - BANNED dry filler & clichés: "you commit decisively", "you seize a cleaner angle", "you succeed at your move", "routes branch toward", "exits lead toward", "you notice", "clutches only", "now within reach", "what do you do?", "shivers down your spine", "air crackles", "sense of dread", "testament to", "against all odds", "palpable tension", "deafening silence".`;
 
-/**
- * Formats a compact Truth-Lock Fact Card & TurnEventPacket (<160 tokens) with zero raw enum leakage in prose rules.
- */
 export function buildCompactFactCardPrompt(fact: TurnFactCard): string {
   const packet = fact.eventPacket;
   const lines = [
@@ -182,12 +199,6 @@ export function buildCompactFactCardPrompt(fact: TurnFactCard): string {
   return lines.join('\n');
 }
 
-/**
- * Builds the rolling-continuity prompt for Local WebLLM:
- * 1) Last 2–3 turns of actual story prose for seamless narrative & combat continuity
- * 2) Player's exact typed move (context only, never verbatim quoting)
- * 3) Compact TurnEventPacket + live NPC awareness/posture + Code Brain Truth Lock
- */
 export function buildRollingStoryPrompt(
   fact: TurnFactCard,
   campaign: CampaignState,
@@ -266,45 +277,171 @@ export function buildRollingStoryPrompt(
   return sections.join('\n\n');
 }
 
+function extractWasmText(output: unknown): string {
+  const first = Array.isArray(output) ? output[0] : output;
+  const generated = (first as { generated_text?: unknown } | undefined)?.generated_text;
+  if (Array.isArray(generated) && generated.length > 0) {
+    const last = generated[generated.length - 1] as { content?: unknown };
+    return typeof last?.content === 'string' ? last.content : '';
+  }
+  return typeof generated === 'string' ? generated : '';
+}
+
 class WebLlmNarratorService {
   private engine: MinimalMlcEngine | null = null;
+  private wasmPipeline: WasmTextGenPipeline | null = null;
+  private activeBackend: 'webgpu' | 'wasm' | null = null;
   private loadedModelId: Exclude<LocalAiModelId, 'none'> | null = null;
   private loadingPromise: Promise<boolean> | null = null;
+  private lastError: string | null = null;
 
   public isWebGpuSupported(): boolean {
     return typeof navigator !== 'undefined' && 'gpu' in navigator;
+  }
+
+  public async hasWorkingWebGpu(): Promise<boolean> {
+    if (!this.isWebGpuSupported()) return false;
+    try {
+      const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
+      const adapter = await gpu?.requestAdapter();
+      return Boolean(adapter);
+    } catch {
+      return false;
+    }
   }
 
   public getLoadedModelId(): Exclude<LocalAiModelId, 'none'> | null {
     return this.loadedModelId;
   }
 
-  /**
-   * Loads & caches a WebLLM model in browser storage (cross-origin fetches bypass our SW cleanly).
-   */
+  public getActiveBackend(): 'webgpu' | 'wasm' | null {
+    return this.activeBackend;
+  }
+
+  public getLastError(): string | null {
+    return this.lastError;
+  }
+
+  private async loadWasmEngine(
+    assignedModelId: Exclude<LocalAiModelId, 'none'>,
+    onProgress?: (update: LoadProgressUpdate) => void,
+    prefixNote?: string
+  ): Promise<boolean> {
+    try {
+      onProgress?.({
+        progress: 0.03,
+        text: prefixNote
+          ? `${prefixNote} Loading CPU/WASM fallback (Qwen2.5 0.5B)…`
+          : 'Initializing CPU/WASM offline runtime (Qwen2.5 0.5B)…',
+      });
+
+      const transformers = await import('@huggingface/transformers');
+      transformers.env.useWasmCache = true;
+      transformers.env.allowLocalModels = false;
+
+      const created = await transformers.pipeline(
+        'text-generation',
+        WASM_FALLBACK_MODEL_ID,
+        {
+          dtype: 'q4',
+          device: 'wasm',
+          progress_callback: (e: {
+            status?: string;
+            progress?: number;
+            file?: string;
+          }) => {
+            if (e.status === 'progress_total' && typeof e.progress === 'number') {
+              const pct = Math.max(0, Math.min(1, e.progress / 100));
+              onProgress?.({
+                progress: pct,
+                text: `Downloading CPU/WASM weights… ${Math.round(pct * 100)}%`,
+              });
+            } else if (e.status === 'progress' && typeof e.progress === 'number') {
+              const pct = Math.max(0, Math.min(0.99, e.progress / 100));
+              onProgress?.({
+                progress: pct,
+                text: `Fetching ${e.file ?? 'model shard'} (${Math.round(pct * 100)}%)…`,
+              });
+            } else if (e.status === 'ready') {
+              onProgress?.({
+                progress: 1,
+                text: 'CPU/WASM model cached and ready for Airplane Mode.',
+              });
+            }
+          },
+        }
+      );
+
+      this.wasmPipeline = created as unknown as WasmTextGenPipeline;
+      this.engine = null;
+      this.activeBackend = 'wasm';
+      this.loadedModelId = assignedModelId;
+      this.lastError = null;
+      onProgress?.({
+        progress: 1,
+        text: 'Mobile Safe CPU/WASM Narrator ready (100% offline).',
+      });
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastError = `CPU/WASM init failed: ${msg}`;
+      this.wasmPipeline = null;
+      this.activeBackend = null;
+      this.loadedModelId = null;
+      onProgress?.({ progress: 0, text: this.lastError });
+      return false;
+    }
+  }
+
   public async loadModel(
     modelId: Exclude<LocalAiModelId, 'none'>,
     onProgress?: (update: LoadProgressUpdate) => void
   ): Promise<boolean> {
-    if (!this.isWebGpuSupported()) {
-      return false;
-    }
-    if (this.engine && this.loadedModelId === modelId) {
-      onProgress?.({ progress: 1, text: 'Model cached and ready in WebGPU memory.' });
+    const spec = WEBLLM_MODELS.find((m) => m.id === modelId);
+    const wantsWasm = spec?.backend === 'wasm' || modelId === WASM_FALLBACK_MODEL_ID;
+
+    if (this.loadedModelId === modelId && (this.engine || this.wasmPipeline)) {
+      onProgress?.({
+        progress: 1,
+        text:
+          this.activeBackend === 'wasm'
+            ? 'CPU/WASM model cached and ready offline.'
+            : 'Model cached and ready in WebGPU memory.',
+      });
       return true;
     }
+
     if (this.loadingPromise) {
       return this.loadingPromise;
     }
 
     this.loadingPromise = (async () => {
-      try {
-        if (this.engine?.unload) {
-          await this.engine.unload().catch(() => undefined);
-          this.engine = null;
-          this.loadedModelId = null;
-        }
+      this.lastError = null;
 
+      if (this.engine?.unload) {
+        await this.engine.unload().catch(() => undefined);
+      }
+      this.engine = null;
+      this.wasmPipeline = null;
+      this.activeBackend = null;
+      this.loadedModelId = null;
+
+      // Direct CPU/WASM path (skips WebGPU entirely)
+      if (wantsWasm) {
+        return this.loadWasmEngine(modelId, onProgress);
+      }
+
+      // WebGPU path with automatic CPU/WASM fallback on missing adapter or GPU crash
+      const hasGpu = await this.hasWorkingWebGpu();
+      if (!hasGpu) {
+        return this.loadWasmEngine(
+          modelId,
+          onProgress,
+          'WebGPU adapter unavailable.'
+        );
+      }
+
+      try {
         const webllm = await import('@mlc-ai/web-llm');
         const created = await webllm.CreateMLCEngine(modelId, {
           initProgressCallback: (report: { progress: number; text: string }) => {
@@ -316,36 +453,55 @@ class WebLlmNarratorService {
         });
 
         this.engine = created as unknown as MinimalMlcEngine;
+        this.activeBackend = 'webgpu';
         this.loadedModelId = modelId;
+        this.lastError = null;
         return true;
-      } catch {
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.lastError = `WebGPU failed (${msg})`;
         this.engine = null;
-        this.loadedModelId = null;
-        return false;
+        return this.loadWasmEngine(
+          modelId,
+          onProgress,
+          `WebGPU failed (${msg}).`
+        );
       } finally {
         this.loadingPromise = null;
       }
     })();
 
-    return this.loadingPromise;
+    const result = await this.loadingPromise;
+    this.loadingPromise = null;
+    return result;
   }
 
-  /**
-   * Unloads active WebGPU model and clears cached WebLLM browser CacheStorage / IndexedDB entries.
-   */
   public async clearCache(): Promise<void> {
     if (this.engine?.unload) {
       await this.engine.unload().catch(() => undefined);
     }
     this.engine = null;
+    this.wasmPipeline = null;
+    this.activeBackend = null;
     this.loadedModelId = null;
+    this.lastError = null;
+
+    try {
+      const { ModelRegistry } = await import('@huggingface/transformers');
+      await ModelRegistry.clear_pipeline_cache('text-generation', WASM_FALLBACK_MODEL_ID, {
+        dtype: 'q4',
+        device: 'wasm',
+      });
+    } catch {
+      // Ignore if Transformers cache was not populated yet
+    }
 
     if (typeof caches !== 'undefined') {
       try {
         const keys = await caches.keys();
         await Promise.all(
           keys
-            .filter((k) => /webllm|mlc|tvm|wasm/i.test(k))
+            .filter((k) => /webllm|mlc|tvm|wasm|transformers/i.test(k))
             .map((k) => caches.delete(k))
         );
       } catch {
@@ -354,10 +510,6 @@ class WebLlmNarratorService {
     }
   }
 
-  /**
-   * Generates turn narration using loaded WebLLM model with rolling story continuity,
-   * strict 12-second failsafe, and Anti-Slop proseCleaner validation, falling back seamlessly to Instant Mode.
-   */
   public async narrateTurn(
     fact: TurnFactCard,
     campaign: CampaignState,
@@ -371,16 +523,52 @@ class WebLlmNarratorService {
 
     if (
       selectedModel === 'none' ||
-      !this.engine ||
       this.loadedModelId !== selectedModel ||
-      campaign.status === 'dead'
+      campaign.status === 'dead' ||
+      (!this.engine && !this.wasmPipeline)
     ) {
       return instantFallback();
     }
 
-    const spec = WEBLLM_MODELS.find((m) => m.id === selectedModel);
     const userPrompt = buildRollingStoryPrompt(fact, campaign, rawPlayerInput);
 
+    // 1. CPU/WASM narration path
+    if (this.activeBackend === 'wasm' && this.wasmPipeline) {
+      try {
+        const timeoutPromise = new Promise<null>((resolve) => {
+          window.setTimeout(() => resolve(null), WEBLLM_INFERENCE_CONFIG.wasmTimeoutMs);
+        });
+
+        const output = await Promise.race([
+          this.wasmPipeline(
+            [
+              { role: 'system', content: SYSTEM_PROMPT },
+              { role: 'user', content: userPrompt },
+            ],
+            {
+              max_new_tokens: WEBLLM_INFERENCE_CONFIG.wasm_max_tokens,
+              temperature: WEBLLM_INFERENCE_CONFIG.temperature,
+              do_sample: true,
+              repetition_penalty: WEBLLM_INFERENCE_CONFIG.repetition_penalty,
+            }
+          ),
+          timeoutPromise,
+        ]);
+
+        if (!output) return instantFallback();
+        const content = extractWasmText(output);
+        const cleaned = cleanProse(content, rawPlayerInput);
+        if (!cleaned.valid) return instantFallback();
+        return { narrative: cleaned.text, source: 'webllm' };
+      } catch {
+        return instantFallback();
+      }
+    }
+
+    // 2. WebGPU (WebLLM) narration path
+    if (!this.engine) return instantFallback();
+
+    const spec = WEBLLM_MODELS.find((m) => m.id === selectedModel);
     const requestPayload: Record<string, unknown> = {
       messages: [
         { role: 'system', content: SYSTEM_PROMPT },
@@ -402,15 +590,11 @@ class WebLlmNarratorService {
         timeoutPromise,
       ]);
 
-      if (!completion) {
-        return instantFallback();
-      }
+      if (!completion) return instantFallback();
 
       const content = completion.choices?.[0]?.message?.content ?? '';
       const cleaned = cleanProse(content, rawPlayerInput);
-      if (!cleaned.valid) {
-        return instantFallback();
-      }
+      if (!cleaned.valid) return instantFallback();
 
       return { narrative: cleaned.text, source: 'webllm' };
     } catch {

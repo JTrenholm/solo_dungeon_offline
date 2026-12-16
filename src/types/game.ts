@@ -250,6 +250,7 @@ export interface TurnFactCard {
   worldName: string;
   worldId?: string;
   locationName: string;
+  roomAtmosphere?: string;
   lighting: string;
   noise: NoiseLevel;
   distance: EngagementDistance;
@@ -258,6 +259,7 @@ export interface TurnFactCard {
   combatState: CombatState;
   actionSummary: string;
   intentKind?: ParsedIntentKind;
+  isStunt?: boolean;
   isNaturalDialogue?: boolean;
   skillUsed?: SkillKey;
   outcomeTier?: DiceRollOutcome['tier'] | 'free-action';

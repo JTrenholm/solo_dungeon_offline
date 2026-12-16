@@ -31,6 +31,15 @@ export interface CommittedTurnResult {
   factCard: TurnFactCard;
   graveyardRecord?: GraveyardRecord;
   soundCue: 'chime' | 'danger' | 'dice';
+  escalationDeltas: string[];
+}
+
+export function formatRollOutcomeTag(tier: DiceRollOutcome['tier']): string {
+  if (tier === 'critical-success') return 'CLEAN HIT · CRIT';
+  if (tier === 'success') return 'CLEAN HIT';
+  if (tier === 'mixed') return 'MIXED';
+  if (tier === 'critical-failure') return 'MISS · CRIT FAIL';
+  return 'MISS';
 }
 
 function deepCloneLocations(locations: LocationNode[]): LocationNode[] {
@@ -148,7 +157,7 @@ export function rollForPlan(
       devilsBargainUsed: false,
       flawTriggered: plan.flawTriggered,
       modifiers: plan.modifiers,
-      summary: `2d10 rolled ${total} vs ${target}%`,
+      summary: `2d10 rolled ${total} vs ${target}% · ${formatRollOutcomeTag(tier)}`,
     };
   } else if (ruleset.diceSystem === '2d6') {
     const d1 = Math.floor(rng() * 6) + 1;
@@ -174,7 +183,7 @@ export function rollForPlan(
       devilsBargainUsed: false,
       flawTriggered: plan.flawTriggered,
       modifiers: plan.modifiers,
-      summary: `2d6 (${d1}+${d2}) ${mod >= 0 ? `+${mod}` : mod} = ${total}`,
+      summary: `2d6 (${d1}+${d2}) ${mod >= 0 ? `+${mod}` : mod} = ${total} · ${formatRollOutcomeTag(tier)}`,
     };
   } else {
     const d20 = Math.floor(rng() * 20) + 1;
@@ -200,7 +209,7 @@ export function rollForPlan(
       devilsBargainUsed: false,
       flawTriggered: plan.flawTriggered,
       modifiers: plan.modifiers,
-      summary: `1d20 (${d20}) ${mod >= 0 ? `+${mod}` : mod} = ${total} vs DC ${dc}`,
+      summary: `1d20 (${d20}) ${mod >= 0 ? `+${mod}` : mod} = ${total} vs DC ${dc} · ${formatRollOutcomeTag(tier)}`,
     };
   }
 
@@ -254,7 +263,7 @@ export function advanceOffscreenWorld(
       playerLoc.distance = 'MID';
       events.push(
         playerLoc.noise === 'LOUD'
-          ? `${mobilePatrol.name} (${mobilePatrol.role}) rushes in from ${adj.name}, drawn by the gunfire and noise.`
+          ? `${mobilePatrol.name} (${mobilePatrol.role}) rushes in from ${adj.name}, drawn by the loud commotion.`
           : `${mobilePatrol.name} (${mobilePatrol.role}) tracks your blood trail from ${adj.name} into ${playerLoc.name}.`
       );
       break; // At most 1 reinforcement per turn for tactical fairness
@@ -294,6 +303,90 @@ export function advanceOffscreenWorld(
   }
 
   return events;
+}
+
+/**
+ * Triggers a concrete, immediate world escalation whenever a Threat Clock or
+ * Pressure/Resolve meter hits maximum (e.g. 6/6) so maxed meters NEVER sit inert.
+ */
+function triggerMaxedMeterEscalation(params: {
+  sourceLabel: string;
+  locations: LocationNode[];
+  activeLoc: LocationNode;
+  vitality: number;
+  combatState: CampaignState['combatState'];
+  playerCover: CoverPosture;
+  primaryMeterLabel: string;
+}): {
+  vitality: number;
+  combatState: CampaignState['combatState'];
+  playerCover: CoverPosture;
+  deltaText: string;
+  narrativeShift: string;
+} {
+  const { sourceLabel, locations, activeLoc, primaryMeterLabel } = params;
+  let { vitality, combatState, playerCover } = params;
+  const byId = new Map(locations.map((l) => [l.id, l]));
+
+  // 1. Converge an active armed patrol from a connected (or nearby) room straight into the player's room
+  const candidateRooms = [
+    ...activeLoc.connections.map((cid) => byId.get(cid)).filter((l): l is LocationNode => Boolean(l)),
+    ...locations.filter((l) => l.id !== activeLoc.id && !activeLoc.connections.includes(l.id)),
+  ];
+  for (const room of candidateRooms) {
+    const patrol = room.npcs.find(
+      (n) =>
+        n.status === 'ACTIVE' &&
+        (n.threatTag === 'ARMED_GUARD' || n.threatTag === 'HEAVY_ENFORCER')
+    );
+    if (patrol) {
+      room.npcs = room.npcs.filter((n) => n.id !== patrol.id);
+      patrol.disposition = 'hostile';
+      activeLoc.npcs.push(patrol);
+      activeLoc.distance = 'MID';
+      activeLoc.noise = 'LOUD';
+      combatState = 'COMBAT';
+      return {
+        vitality,
+        combatState,
+        playerCover,
+        deltaText: `${sourceLabel} — ${patrol.name} converges from ${room.name}`,
+        narrativeShift: `${sourceLabel}: ${patrol.name} (${patrol.role}) bursts in from ${room.name} with weapons raised, locking the room into hostile footing.`,
+      };
+    }
+  }
+
+  // 2. Otherwise seal a CLEAR exit shut (leaving at least one other route if multiple exist)
+  const clearExits = activeLoc.connections.filter(
+    (cid) => (activeLoc.exitStatus[cid] ?? 'CLEAR') === 'CLEAR'
+  );
+  if (clearExits.length > 0) {
+    const sealedId = clearExits[0];
+    const sealedTarget = byId.get(sealedId);
+    activeLoc.exitStatus[sealedId] = 'LOCKED';
+    activeLoc.noise = 'LOUD';
+    const targetName = sealedTarget?.name ?? 'the nearest exit';
+    return {
+      vitality,
+      combatState,
+      playerCover,
+      deltaText: `${sourceLabel} — Exit to ${targetName} sealed`,
+      narrativeShift: `${sourceLabel}: Heavy bolts slam shut across the passage to ${targetName}, sealing the lane behind you.`,
+    };
+  }
+
+  // 3. Otherwise surge the room's active hazard/flooding, flushing the player from cover
+  const hazardName = activeLoc.hazards[0] ?? 'rising hazard pressure';
+  vitality = Math.max(0, vitality - 1);
+  activeLoc.noise = 'LOUD';
+  playerCover = 'EXPOSED';
+  return {
+    vitality,
+    combatState,
+    playerCover,
+    deltaText: `${sourceLabel} — ${hazardName} surges (-1 ${primaryMeterLabel})`,
+    narrativeShift: `${sourceLabel}: ${hazardName} surges across ${activeLoc.name}, forcing you out of cover.`,
+  };
 }
 
 /**
@@ -554,9 +647,11 @@ export function commitResolvedTurn(params: {
 
   // --- ZERO-RISK FREE ACTION PATH ---
   if (!plan.requiresRoll) {
+    let moveGuardAlertBeat: TurnFactCard['npcBeat'];
     if (plan.intent === 'move' && plan.targetLocationId) {
       const dest = locations.find((l) => l.id === plan.targetLocationId);
       if (dest && currentLoc.connections.includes(dest.id)) {
+        const wasAlreadyVisited = dest.visited;
         currentLocationId = dest.id;
         dest.visited = true;
         dest.discovered = true;
@@ -566,6 +661,38 @@ export function commitResolvedTurn(params: {
         });
         deltas.push(`Moved cleanly to ${dest.name}`);
         soundCue = 'chime';
+
+        // Living NPCs: armed guards do NOT stand like statues when you pass back through their room
+        const roomGuard = dest.npcs.find(
+          (n) =>
+            n.status === 'ACTIVE' &&
+            (n.threatTag === 'ARMED_GUARD' || n.threatTag === 'HEAVY_ENFORCER')
+        );
+        if (roomGuard && (wasAlreadyVisited || dest.noise !== 'QUIET')) {
+          dest.noise = 'ALERT';
+          if (wasAlreadyVisited && roomGuard.disposition === 'wary') {
+            roomGuard.disposition = 'hostile';
+            deltas.push(`${roomGuard.name} spots you (hostile)`);
+            soundCue = 'danger';
+          } else {
+            deltas.push(`${roomGuard.name} challenges the doorway`);
+          }
+          const primaryWeapon = roomGuard.gear.split(',')[0].trim().toLowerCase();
+          physicalRoomShift = `${roomGuard.name} steps across the open lane of ${dest.name} with ${withArticle(primaryWeapon, true)} leveled toward the threshold.`;
+          moveGuardAlertBeat = {
+            name: roomGuard.name,
+            role: roomGuard.role,
+            threatTag: roomGuard.threatTag,
+            disposition: roomGuard.disposition,
+            status: roomGuard.status,
+            gear: roomGuard.gear,
+            tell: roomGuard.panicOrCombatTell,
+            reaction: `pivots toward the doorway and brings ${withArticle(primaryWeapon, true)} up`,
+            spokenLine: wasAlreadyVisited
+              ? `"Back again? Halt—step out into the light where I can see your hands."`
+              : `"Who's moving at the arch? Stand clear before I put you down."`,
+          };
+        }
       }
     } else if (plan.intent === 'rob') {
       // Collect uncollected dropped loot cleanly
@@ -638,6 +765,7 @@ export function commitResolvedTurn(params: {
       worldName: campaign.world.name,
       worldId: campaign.world.id,
       locationName: activeLoc.name,
+      roomAtmosphere: activeLoc.atmosphere,
       lighting: activeLoc.lighting,
       noise: activeLoc.noise,
       distance: activeLoc.distance,
@@ -646,25 +774,29 @@ export function commitResolvedTurn(params: {
       combatState,
       actionSummary: plan.normalizedAction,
       intentKind: plan.intent,
+      isStunt: false,
       isNaturalDialogue: isDialogue,
       outcomeTier: 'free-action',
       roomNpcs: activeRoomNpcs,
       actionableDetail,
-      npcBeat: spokenTarget
-        ? {
-            name: spokenTarget.name,
-            role: spokenTarget.role,
-            threatTag: spokenTarget.threatTag,
-            disposition: spokenTarget.disposition,
-            status: spokenTarget.status,
-            gear: spokenTarget.gear,
-            tell: buildActiveNpcBehavior(spokenTarget, campaign.world.id, activeLoc.name),
-            reaction: isDialogue
-              ? 'keeps eyes flicking to the doorway and answers in a low voice'
-              : 'stays focused on the room, unaware of you behind cover',
-            spokenLine,
-          }
-        : undefined,
+      physicalRoomShift,
+      npcBeat:
+        moveGuardAlertBeat ??
+        (spokenTarget
+          ? {
+              name: spokenTarget.name,
+              role: spokenTarget.role,
+              threatTag: spokenTarget.threatTag,
+              disposition: spokenTarget.disposition,
+              status: spokenTarget.status,
+              gear: spokenTarget.gear,
+              tell: buildActiveNpcBehavior(spokenTarget, campaign.world.id, activeLoc.name),
+              reaction: isDialogue
+                ? 'keeps eyes flicking to the doorway and answers in a low voice'
+                : 'stays focused on the room, unaware of you behind cover',
+              spokenLine,
+            }
+          : undefined),
       vitalityNow: vitality,
       maxVitality: campaign.maxVitality,
       secondaryLabel: campaign.ruleset.secondaryMeterLabel,
@@ -697,7 +829,7 @@ export function commitResolvedTurn(params: {
       updatedAt: Date.now(),
     };
 
-    return { nextCampaign, factCard, soundCue };
+    return { nextCampaign, factCard, soundCue, escalationDeltas: [] };
   }
 
   // --- RISKY TURN RESOLUTION (SINGLE CALCULATION PASS) ---
@@ -707,7 +839,7 @@ export function commitResolvedTurn(params: {
         ...baseRoll,
         tier: 'mixed',
         devilsBargainUsed: true,
-        summary: `${baseRoll.summary} → Devil's Bargain (Mixed)`,
+        summary: `${baseRoll.summary.replace(/\s*·\s*MISS(?:\s*·\s*CRIT FAIL)?$/, '')} · MIXED (Devil's Bargain)`,
       }
     : baseRoll;
 
@@ -1194,7 +1326,9 @@ export function commitResolvedTurn(params: {
         woundDelta = inflicted.label;
         deltas.push(`Wound: ${inflicted.label}`);
       }
-      physicalRoomShift = `${currentLoc.hazards[0] ?? 'The terrain'} catches you flat-footed and exposes your position.`;
+      physicalRoomShift = plan.isStunt
+        ? 'Every eye in earshot locks onto your exposed footing.'
+        : `You lose traction across ${currentLoc.hazards[0]?.toLowerCase() ?? 'the rough ground'} and expose your position.`;
       soundCue = 'danger';
     }
   }
@@ -1221,6 +1355,155 @@ export function commitResolvedTurn(params: {
     soundCue = 'danger';
   }
 
+  // --- STUNT REALISM & LIVING NPC REACTIONS (NPCS ARE NEVER SILENT STATUES) ---
+  const pickReactiveNpc = (loc: LocationNode): LocationNpc | undefined => {
+    const active = loc.npcs.filter((n) => n.status === 'ACTIVE');
+    return (
+      active.find((n) => n.threatTag === 'HEAVY_ENFORCER') ??
+      active.find((n) => n.threatTag === 'ARMED_GUARD') ??
+      active.find((n) => n.threatTag === 'IMPROVISED_DEFENDER') ??
+      active[0]
+    );
+  };
+
+  if (plan.isStunt) {
+    // Flashy stunts ALWAYS break stealth, make noise, and expose you
+    activeLocNow.noise = 'LOUD';
+    deltas.push('Cover blown (loud stunt)');
+    const stuntWitness = pickReactiveNpc(activeLocNow);
+    if (stuntWitness && !npcBeat) {
+      const weapon = stuntWitness.gear.split(',')[0].trim().toLowerCase();
+      if (
+        stuntWitness.threatTag === 'ARMED_GUARD' ||
+        stuntWitness.threatTag === 'HEAVY_ENFORCER'
+      ) {
+        stuntWitness.disposition = 'hostile';
+        combatState = 'COMBAT';
+        deltas.push(`${stuntWitness.name} alerted (hostile)`);
+        npcBeat = {
+          name: stuntWitness.name,
+          role: stuntWitness.role,
+          threatTag: stuntWitness.threatTag,
+          disposition: stuntWitness.disposition,
+          status: stuntWitness.status,
+          gear: stuntWitness.gear,
+          tell: stuntWitness.panicOrCombatTell,
+          reaction: `snaps around at the crash and swings ${withArticle(weapon, true)} straight at your chest`,
+          spokenLine: `"What in hell—hands up, right now!"`,
+        };
+      } else if (stuntWitness.threatTag === 'IMPROVISED_DEFENDER') {
+        stuntWitness.disposition = 'hostile';
+        npcBeat = {
+          name: stuntWitness.name,
+          role: stuntWitness.role,
+          threatTag: stuntWitness.threatTag,
+          disposition: stuntWitness.disposition,
+          status: stuntWitness.status,
+          gear: stuntWitness.gear,
+          tell: stuntWitness.panicOrCombatTell,
+          reaction: `whips around at the clatter, raising ${withArticle(weapon, true)} two-handed`,
+          spokenLine: `"Hold it! Who's tearing through here?"`,
+        };
+      } else {
+        npcBeat = {
+          name: stuntWitness.name,
+          role: stuntWitness.role,
+          threatTag: stuntWitness.threatTag,
+          disposition: stuntWitness.disposition,
+          status: stuntWitness.status,
+          gear: stuntWitness.gear,
+          tell: stuntWitness.panicOrCombatTell,
+          reaction: `stumbles back from the impact and shouts toward the nearest corridor`,
+          spokenLine: `"Watch! Someone's loose in ${activeLocNow.name}!"`,
+        };
+      }
+      soundCue = 'danger';
+    }
+    if (isSuccess) {
+      physicalRoomShift = `Your boots slam down across the open floor of ${activeLocNow.name}—every eye in earshot snaps straight onto you, cover completely blown.`;
+    }
+  } else if (!npcBeat && (isFail || isMixed || plan.isLoud)) {
+    // Non-stunt noisy, mixed, or failed actions STILL provoke active NPCs in the room
+    const reactiveNpc = pickReactiveNpc(activeLocNow);
+    if (reactiveNpc) {
+      const weapon = reactiveNpc.gear.split(',')[0].trim().toLowerCase();
+      const isArmed =
+        reactiveNpc.threatTag === 'ARMED_GUARD' ||
+        reactiveNpc.threatTag === 'HEAVY_ENFORCER';
+
+      if (isFail) {
+        if (isArmed) {
+          reactiveNpc.disposition = 'hostile';
+          activeLocNow.noise = 'LOUD';
+          combatState = 'COMBAT';
+          const clearExit = activeLocNow.connections.find(
+            (cid) => (activeLocNow.exitStatus[cid] ?? 'CLEAR') === 'CLEAR'
+          );
+          if (clearExit) {
+            activeLocNow.exitStatus[clearExit] = 'GUARDED';
+          }
+          deltas.push(`${reactiveNpc.name} turns hostile`);
+          npcBeat = {
+            name: reactiveNpc.name,
+            role: reactiveNpc.role,
+            threatTag: reactiveNpc.threatTag,
+            disposition: reactiveNpc.disposition,
+            status: reactiveNpc.status,
+            gear: reactiveNpc.gear,
+            tell: reactiveNpc.panicOrCombatTell,
+            reaction: `steps into the lane with ${withArticle(weapon, true)} leveled and blocks the sightline`,
+            spokenLine: `"Hold it right there—step into the light before I drop you!"`,
+          };
+        } else if (reactiveNpc.threatTag === 'IMPROVISED_DEFENDER') {
+          reactiveNpc.disposition = 'hostile';
+          activeLocNow.noise = 'ALERT';
+          npcBeat = {
+            name: reactiveNpc.name,
+            role: reactiveNpc.role,
+            threatTag: reactiveNpc.threatTag,
+            disposition: reactiveNpc.disposition,
+            status: reactiveNpc.status,
+            gear: reactiveNpc.gear,
+            tell: reactiveNpc.panicOrCombatTell,
+            reaction: `hefts ${withArticle(weapon, true)} toward the sound and backs toward the arch`,
+            spokenLine: `"Stay back—I heard that! Show yourself!"`,
+          };
+        } else {
+          activeLocNow.noise = 'ALERT';
+          npcBeat = {
+            name: reactiveNpc.name,
+            role: reactiveNpc.role,
+            threatTag: reactiveNpc.threatTag,
+            disposition: reactiveNpc.disposition,
+            status: reactiveNpc.status,
+            gear: reactiveNpc.gear,
+            tell: reactiveNpc.panicOrCombatTell,
+            reaction: `freezes and backs away from the clatter toward the side doorway`,
+            spokenLine: `"Who's over there? Don't come closer—the watch is right outside!"`,
+          };
+        }
+      } else if (isArmed) {
+        activeLocNow.noise = plan.isLoud ? 'LOUD' : 'ALERT';
+        if (plan.isLoud && reactiveNpc.disposition !== 'allied') {
+          reactiveNpc.disposition = 'hostile';
+        } else if (reactiveNpc.disposition === 'neutral') {
+          reactiveNpc.disposition = 'wary';
+        }
+        npcBeat = {
+          name: reactiveNpc.name,
+          role: reactiveNpc.role,
+          threatTag: reactiveNpc.threatTag,
+          disposition: reactiveNpc.disposition,
+          status: reactiveNpc.status,
+          gear: reactiveNpc.gear,
+          tell: reactiveNpc.panicOrCombatTell,
+          reaction: `turns sharp toward the noise, shifting ${withArticle(weapon, true)} into a ready grip`,
+          spokenLine: `"I heard boots over there—keep clear of the arch or answer for it."`,
+        };
+      }
+    }
+  }
+
   // --- DESPERATE STANCE EXTRA STAKES & COVER POSTURE TRANSITION ---
   const stance = plan.stance ?? 'standard';
   if (stance === 'desperate' && !isSuccess) {
@@ -1228,10 +1511,10 @@ export function commitResolvedTurn(params: {
     deltas.push(`Desperate fallout (+1 ${campaign.ruleset.secondaryMeterLabel})`);
   }
 
-  if (plan.intent === 'stealth' || plan.intent === 'recover' || (stance === 'careful' && isSuccess)) {
-    playerCover = 'SOLID_COVER';
-  } else if (stance === 'desperate' || plan.isStunt || isFail) {
+  if (plan.isStunt || stance === 'desperate' || isFail) {
     playerCover = 'EXPOSED';
+  } else if (plan.intent === 'stealth' || plan.intent === 'recover' || (stance === 'careful' && isSuccess)) {
+    playerCover = 'SOLID_COVER';
   } else if (isMixed || plan.intent === 'combat' || plan.intent === 'move') {
     playerCover = 'FRAGILE_COVER';
   } else {
@@ -1239,6 +1522,7 @@ export function commitResolvedTurn(params: {
   }
 
   // --- ADVANCE CLOCKS ON FAILURE / RELENTLESS PRESSURE ---
+  const escalationDeltas: string[] = [];
   if (
     !acceptBargain &&
     clocks.length > 0 &&
@@ -1249,6 +1533,59 @@ export function commitResolvedTurn(params: {
       clk.filled += 1;
       deltas.push(`Clock "${clk.name}" ${clk.filled}/${clk.segments}`);
     }
+  }
+
+  // --- MAXED THREAT CLOCKS FIRE IMMEDIATELY (NEVER SIT INERT AT 6/6) ---
+  for (let i = 0; i < clocks.length; i++) {
+    const clk = clocks[i];
+    if (clk.segments > 0 && clk.filled >= clk.segments) {
+      const esc = triggerMaxedMeterEscalation({
+        sourceLabel: `Clock "${clk.name}" (${clk.segments}/${clk.segments})`,
+        locations,
+        activeLoc: activeLocNow,
+        vitality,
+        combatState,
+        playerCover,
+        primaryMeterLabel: campaign.ruleset.primaryMeterLabel,
+      });
+      vitality = esc.vitality;
+      combatState = esc.combatState;
+      playerCover = esc.playerCover;
+      clk.filled = 0;
+      if (clocks[i + 1] && clocks[i + 1].filled < clocks[i + 1].segments) {
+        clocks[i + 1].filled += 1;
+      }
+      escalationDeltas.push(esc.deltaText);
+      deltas.push(esc.deltaText);
+      physicalRoomShift = physicalRoomShift
+        ? `${physicalRoomShift} ${esc.narrativeShift}`
+        : esc.narrativeShift;
+      soundCue = 'danger';
+      break;
+    }
+  }
+
+  // --- MAXED PRESSURE / RESOLVE METER FIRES IMMEDIATELY & RESETS CLEANLY ---
+  if (campaign.secondaryMeterMax > 0 && secondaryMeter >= campaign.secondaryMeterMax) {
+    const esc = triggerMaxedMeterEscalation({
+      sourceLabel: `${campaign.ruleset.secondaryMeterLabel} Maxed (${campaign.secondaryMeterMax}/${campaign.secondaryMeterMax})`,
+      locations,
+      activeLoc: activeLocNow,
+      vitality,
+      combatState,
+      playerCover,
+      primaryMeterLabel: campaign.ruleset.primaryMeterLabel,
+    });
+    vitality = esc.vitality;
+    combatState = esc.combatState;
+    playerCover = esc.playerCover;
+    secondaryMeter = 0;
+    escalationDeltas.push(esc.deltaText);
+    deltas.push(esc.deltaText);
+    physicalRoomShift = physicalRoomShift
+      ? `${physicalRoomShift} ${esc.narrativeShift}`
+      : esc.narrativeShift;
+    soundCue = 'danger';
   }
 
   // --- LIVING OPEN SANDBOX: ADVANCE OFFSCREEN WORLD ---
@@ -1362,6 +1699,7 @@ export function commitResolvedTurn(params: {
     worldName: campaign.world.name,
     worldId: campaign.world.id,
     locationName: activeLocNow.name,
+    roomAtmosphere: activeLocNow.atmosphere,
     lighting: activeLocNow.lighting,
     noise: activeLocNow.noise,
     distance: activeLocNow.distance,
@@ -1370,6 +1708,7 @@ export function commitResolvedTurn(params: {
     combatState,
     actionSummary: plan.normalizedAction,
     intentKind: plan.intent,
+    isStunt: plan.isStunt,
     skillUsed: plan.skill,
     outcomeTier: effectiveRoll.tier,
     devilsBargainCost,
@@ -1393,7 +1732,7 @@ export function commitResolvedTurn(params: {
       })),
     physicalRoomShift,
     evidenceDropped,
-    offscreenEvent: offscreenNotes[0],
+    offscreenEvent: escalationDeltas[0] ?? offscreenNotes[0],
     woundDelta,
     vitalityNow: vitality,
     maxVitality: campaign.maxVitality,
@@ -1432,6 +1771,7 @@ export function commitResolvedTurn(params: {
     factCard,
     graveyardRecord,
     soundCue,
+    escalationDeltas,
   };
 }
 
@@ -1462,9 +1802,39 @@ export function injectWorldEvent(
     locations.find((l) => l.id === campaign.currentLocationId) ?? locations[0];
   currentLoc.noise = currentLoc.noise === 'QUIET' ? 'ALERT' : currentLoc.noise;
 
+  let vitality = campaign.vitality;
+  let combatState = campaign.combatState;
+  let playerCover: CoverPosture = campaign.playerCover ?? 'SOLID_COVER';
   const clocks = campaign.clocks.map((c) => ({ ...c }));
-  if (clocks.length > 0 && clocks[0].filled < clocks[0].segments) {
-    clocks[0].filled += 1;
+  const eventDeltas: string[] = ['World Event Injected'];
+  let escalationText = '';
+
+  if (clocks.length > 0) {
+    if (clocks[0].filled < clocks[0].segments) {
+      clocks[0].filled += 1;
+    }
+    if (clocks[0].segments > 0 && clocks[0].filled >= clocks[0].segments) {
+      const esc = triggerMaxedMeterEscalation({
+        sourceLabel: `Clock "${clocks[0].name}" (${clocks[0].segments}/${clocks[0].segments})`,
+        locations,
+        activeLoc: currentLoc,
+        vitality,
+        combatState,
+        playerCover,
+        primaryMeterLabel: campaign.ruleset.primaryMeterLabel,
+      });
+      vitality = esc.vitality;
+      combatState = esc.combatState;
+      playerCover = esc.playerCover;
+      clocks[0].filled = 0;
+      if (clocks[1] && clocks[1].filled < clocks[1].segments) {
+        clocks[1].filled += 1;
+      }
+      eventDeltas.push(esc.deltaText);
+      escalationText = ` ${esc.narrativeShift}`;
+    } else {
+      eventDeltas.push(`Clock "${clocks[0].name}" ${clocks[0].filled}/${clocks[0].segments}`);
+    }
   }
 
   const nextTurn = campaign.turn + 1;
@@ -1474,15 +1844,18 @@ export function injectWorldEvent(
     locationId: currentLoc.id,
     locationName: currentLoc.name,
     playerInput: `[World Event] ${trimmed}`,
-    narrative: `The world shifts across ${campaign.world.name}: ${trimmed} Every faction in earshot adjusts its footing around ${currentLoc.name}.`,
+    narrative: `The world shifts across ${campaign.world.name}: ${trimmed} Every faction in earshot adjusts its footing around ${currentLoc.name}.${escalationText}`,
     narratorSource: 'instant',
-    deltas: ['World Event Injected', ...(clocks[0] ? [`Clock "${clocks[0].name}" ${clocks[0].filled}/${clocks[0].segments}`] : [])],
+    deltas: eventDeltas,
     timestamp: Date.now(),
   };
 
   return {
     ...campaign,
     turn: nextTurn,
+    vitality,
+    combatState,
+    playerCover,
     locations,
     clocks,
     looseEnds: [...(campaign.looseEnds ?? []), trimmed],

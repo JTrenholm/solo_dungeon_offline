@@ -320,8 +320,8 @@ export const DiceTray: React.FC<DiceTrayProps> = ({
           }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-mono font-semibold tabular-nums" style={{ color: 'var(--pg-accent)' }}>
-              {plan.oddsLabel}
+            <span className="text-xs font-mono font-semibold tabular-nums" style={{ color: verdict ? verdict.color : 'var(--pg-accent)' }}>
+              {rolledPreview ? rolledPreview.roll.summary : plan.oddsLabel}
             </span>
             <span className="text-[11px]" style={{ color: 'var(--pg-text-muted)' }}>
               {plan.usesAmmo

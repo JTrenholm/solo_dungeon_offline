@@ -123,7 +123,9 @@ function buildNormalizedAction(
     case 'recover':
       return 'bandage wounds and stabilize breathing behind cover';
     default:
-      return 'improvise a tactical move in the room';
+      return isStunt
+        ? 'attempt a flashy acrobatic stunt across the open floor'
+        : 'improvise a tactical move in the room';
   }
 }
 
@@ -187,12 +189,13 @@ export function computeOddsAndModifiers(params: {
     });
   }
 
-  // 3. Reckless stunt penalty (-30% to -45% under Gritty Realism / strict physics)
+  // 3. Reckless stunt penalty: strict under Gritty Realism, moderate under Survival Horror & Pulp/Heroic
   if (isStunt) {
-    if (ruleset.stuntStrictness === 'strict') {
-      const harsh = /(backflip|mid-air|blindfold|two guns|through glass|off the roof|acrobatic|jump over)/.test(
+    const harsh =
+      /\b(triple backflip|double backflip|backflip|frontflip|somersault|cartwheel|handspring|mid-air|blindfold|two guns|through glass|off the roof|acrobatic|jump over)\b/.test(
         rawInput.toLowerCase()
       );
+    if (ruleset.stuntStrictness === 'strict') {
       modifiers.push({
         label: harsh ? 'Reckless Stunt (Strict)' : 'High-Risk Stunt',
         value: isD100 ? (harsh ? -40 : -30) : is2d6 ? -3 : -5,
@@ -200,15 +203,15 @@ export function computeOddsAndModifiers(params: {
       });
     } else if (ruleset.stuntStrictness === 'grounded') {
       modifiers.push({
-        label: 'Risky Stunt',
-        value: isD100 ? -15 : -1,
+        label: harsh ? 'Reckless Stunt' : 'Risky Stunt',
+        value: isD100 ? (harsh ? -25 : -15) : is2d6 ? -2 : -3,
         kind: 'negative',
       });
     } else {
       modifiers.push({
-        label: 'Cinematic Flair',
-        value: isD100 ? 10 : 1,
-        kind: 'positive',
+        label: harsh ? 'Flashy Stunt Penalty' : 'Risky Stunt',
+        value: isD100 ? (harsh ? -15 : -10) : is2d6 ? -1 : -2,
+        kind: 'negative',
       });
     }
   }
@@ -376,7 +379,7 @@ export function parseFreeformAction(
   const targetNpc = findTargetNpc(lower, currentLoc);
 
   const isStunt =
-    /(flip|backflip|vault|swing across|dive through|leap over|jump across|slide under|sprint across|drop from|acrobatic|blindfold|two guns)/.test(
+    /\b(triple backflip|double backflip|backflip|frontflip|somersault|cartwheel|handspring|flip|parkour|vault|swing across|dive through|leap over|jump over|jump across|slide under|sprint across|drop from|acrobatic|blindfold|two guns)\b/.test(
       lower
     );
   const usesAmmo =
@@ -385,7 +388,8 @@ export function parseFreeformAction(
     );
   const isLoud =
     usesAmmo ||
-    /(smash|kick down|shout|yell|scream|explod|charge|brawl|break open|shatter)/.test(lower);
+    isStunt ||
+    /(smash|kick down|kick open|break down|shout|yell|scream|explod|charge|brawl|break open|shatter)/.test(lower);
 
   const inActiveCombat = campaign.combatState === 'COMBAT';
 
@@ -426,7 +430,8 @@ export function parseFreeformAction(
   let usesSupplies = false;
 
   const isAggressiveOrActive =
-    /(attack|shoot|fire|stab|strike|hit|kick|smash|steal|rob|pickpocket|grab|sneak past|slip past|pick lock|pry|break|force|tackle|choke|kill|betray|kidnap|tie up)/.test(
+    isStunt ||
+    /(attack|shoot|fire|stab|strike|hit|kick|smash|steal|rob|pickpocket|grab|sneak past|slip past|pick lock|pry|break|force|tackle|choke|kill|betray|kidnap|tie up|jump|leap|vault|sprint|climb|dodge|somersault|cartwheel|backflip|flip)/.test(
       lower
     );
 
@@ -472,15 +477,29 @@ export function parseFreeformAction(
     Boolean(targetLoc) ||
     /^(go|move|head|walk|slip|travel|enter|retreat|flee|exit|leave|run to)\b/.test(lower);
   const isSearch =
-    /(search|inspect|examine|investigate|rummage|check bag|surgeon.?s bag|clue|lead|body|corpse|pockets|desk|wall safe|the safe)\b/.test(
+    /(search|inspect|examine|investigate|rummage|check bag|surgeon.?s bag|clue|lead|body|corpse|pockets|desk|wall safe|the safe|spot|analyze|decipher|read the)/.test(
       lower
     );
   const isStealth =
-    /(sneak|hide|crouch|creep|duck|evade|dodge|climb|vault|slip past|stealth|shadow)/.test(lower);
+    !isStunt &&
+    /\b(sneak|hide|crouch|creep|slip past|stealth|shadow|blend in)\b/.test(lower);
+  const isAcrobaticOrAgility =
+    isStunt ||
+    /\b(backflip|frontflip|somersault|cartwheel|handspring|flip|parkour|jump|leap|vault|sprint|climb|dodge|duck|roll|tumble|dash|evade)\b/.test(
+      lower
+    );
+  const isForceOrBrawn =
+    /\b(force open|kick open|kick down|break down|break open|shoulder|heave|lift|drag|smash|wrench open|rip open|push aside|hold the door|brace the door|muscle)\b/.test(
+      lower
+    );
+  const isEndureOrGrit =
+    /\b(endure|brace|hold breath|hold my breath|push through|resist|withstand|tough out|shrug off|steady myself|keep standing|ignore the pain|grit my teeth|power through)\b/.test(
+      lower
+    );
   const isParley =
     isCoerciveParley ||
     isNaturalConversation ||
-    /(talk|ask|bluff|lie|convince|threaten|bribe|negotiate|calm|distract|parley|speak|forged pass|show pass|intimidate|ally|recruit)/.test(
+    /(talk|ask|bluff|lie|convince|threaten|bribe|negotiate|calm|distract|parley|speak|forged pass|show pass|intimidate|ally|recruit|persuade)/.test(
       lower
     );
   const isCraft =
@@ -521,7 +540,7 @@ export function parseFreeformAction(
     requiresRoll = true;
   } else if (isCombat) {
     intent = 'combat';
-    skill = usesAmmo ? 'agility' : 'brawn';
+    skill = usesAmmo || isStunt ? 'agility' : 'brawn';
     requiresRoll = true;
   } else if (canSpeakFreely) {
     // Asking a direct question to a non-hostile NPC resolves smoothly without a forced roll
@@ -545,13 +564,14 @@ export function parseFreeformAction(
     requiresRoll = true;
   } else if (isMove) {
     intent = 'move';
-    skill = /(sneak|quiet|slip|creep)/.test(lower) ? 'agility' : 'agility';
+    skill = 'agility';
     const destId = targetLoc?.id ?? currentLoc.connections[0];
     const exitState = destId ? currentLoc.exitStatus[destId] ?? 'CLEAR' : 'CLEAR';
     const pinned = hasWound(campaign.wounds, 'PINNED');
     const hostileBlocking =
       inActiveCombat ||
       pinned ||
+      isStunt ||
       exitState !== 'CLEAR' ||
       currentLoc.npcs.some(
         (n) =>
@@ -561,6 +581,19 @@ export function parseFreeformAction(
       );
     // Moving through a genuinely CLEAR exit without active combat or blocking hostiles is a ZERO-RISK free action!
     requiresRoll = hostileBlocking;
+  } else if (isStunt) {
+    // Flashy acrobatic stunts ALWAYS route to AGILITY, NEVER WITS, and NEVER count as stealth!
+    intent = 'general';
+    skill = 'agility';
+    requiresRoll = true;
+  } else if (isForceOrBrawn) {
+    intent = 'general';
+    skill = 'brawn';
+    requiresRoll = true;
+  } else if (isEndureOrGrit) {
+    intent = 'general';
+    skill = 'grit';
+    requiresRoll = true;
   } else if (isSearch) {
     intent = 'search';
     skill = 'wits';
@@ -575,6 +608,10 @@ export function parseFreeformAction(
     requiresRoll = true;
   } else if (isStealth) {
     intent = 'stealth';
+    skill = 'agility';
+    requiresRoll = true;
+  } else if (isAcrobaticOrAgility) {
+    intent = 'general';
     skill = 'agility';
     requiresRoll = true;
   } else {

@@ -125,3 +125,38 @@ test('custom world premise generates a valid open-world campaign with Turn 1 log
   assert.ok(campaign.locations.length >= 8 && campaign.locations.length <= 10);
   assert.ok(campaign.log[0].narrative.includes('Ashfall Station') || campaign.log[0].narrative.includes('blizzard'));
 });
+
+test('every room in built-in worlds has unique cover, lighting, and hazards (Inner Reliquary Vault never reuses Turn 1 crates/torches)', () => {
+  const ruleset = BUILT_IN_RULESETS[0];
+
+  for (const world of BUILT_IN_WORLDS) {
+    const { locations } = generateOpenWorld(world, ruleset, 7070);
+    const primaryCovers = locations.map((l) => l.cover[0]);
+    const uniqueCovers = new Set(primaryCovers);
+    assert.equal(
+      uniqueCovers.size,
+      locations.length,
+      `Every room in ${world.name} must have its own unique primary cover prop`
+    );
+  }
+
+  const reliquary = BUILT_IN_WORLDS.find((w) => w.id === 'sunken-reliquary')!;
+  const { locations: relLocs } = generateOpenWorld(reliquary, ruleset, 2026);
+  const vault = relLocs.find((l) => l.name === 'Inner Reliquary Vault');
+  assert.ok(vault, 'Inner Reliquary Vault must exist in The Sunken Reliquary');
+  assert.ok(
+    vault.cover.some((c) => /bronze vault door/i.test(c)),
+    `Inner Reliquary Vault should have vault-specific cover, got: ${vault.cover.join(', ')}`
+  );
+  assert.equal(
+    vault.cover.some((c) => /expedition crates/i.test(c)),
+    false,
+    'Inner Reliquary Vault must NEVER reuse Turn 1 stacked expedition crates'
+  );
+  assert.equal(
+    /pitch-torch glow/i.test(vault.lighting),
+    false,
+    'Inner Reliquary Vault must NEVER reuse Turn 1 smoky pitch-torch glow'
+  );
+});
+

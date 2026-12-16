@@ -348,3 +348,267 @@ test('Confirmed Undo restores exact prior state cleanly on non-fatal turns', () 
   assert.equal(restored.supplies, campaign.supplies);
   assert.equal(restored.undoStack.length, 0);
 });
+
+test('roll summaries always stamp the actual outcome tier (MISS/MIXED/CLEAN HIT) and never print (10+ clean) on misses', () => {
+  const twoD6Ruleset = BUILT_IN_RULESETS.find((r) => r.diceSystem === '2d6')!;
+  const campaign2d6 = createNewCampaign({
+    slotId: 1,
+    playMode: 'visual',
+    character: makeTestCharacter(),
+    world: BUILT_IN_WORLDS[0],
+    ruleset: twoD6Ruleset,
+    seed: 101,
+  });
+
+  const plan = parseFreeformAction('pick the lock on the panel', campaign2d6);
+
+  // Low roll (1+1) -> MISS
+  const miss = rollForPlan(plan, campaign2d6, () => 0.01);
+  assert.ok(miss.roll.tier === 'failure' || miss.roll.tier === 'critical-failure');
+  assert.match(miss.roll.summary, /· MISS/);
+  assert.doesNotMatch(miss.roll.summary, /10\+ clean/i);
+
+  // Mid roll (3+4) -> MIXED
+  const mixed = rollForPlan(plan, campaign2d6, () => 0.45);
+  assert.equal(mixed.roll.tier, 'mixed');
+  assert.match(mixed.roll.summary, /· MIXED$/);
+  assert.doesNotMatch(mixed.roll.summary, /10\+ clean/i);
+
+  // High roll (6+6) -> CLEAN HIT
+  const hit = rollForPlan(plan, campaign2d6, () => 0.99);
+  assert.ok(hit.roll.tier === 'success' || hit.roll.tier === 'critical-success');
+  assert.match(hit.roll.summary, /· CLEAN HIT/);
+  assert.doesNotMatch(hit.roll.summary, /10\+ clean/i);
+});
+
+test('maxed threat clock (6/6) and maxed pressure/resolve meter trigger immediate world escalations and reset cleanly', () => {
+  const campaign = makeGrittyCampaign();
+  const loc = campaign.locations.find((l) => l.id === campaign.currentLocationId)!;
+  const adj = campaign.locations.find((l) => l.id === loc.connections[0])!;
+
+  // Ensure adjacent room has an armed patrol ready to converge
+  adj.npcs = [
+    {
+      id: 'npc-clock-patrol',
+      name: 'Warden Kael',
+      role: 'Shock Guard',
+      faction: 'Corsairs',
+      disposition: 'wary',
+      threatTag: 'ARMED_GUARD',
+      status: 'ACTIVE',
+      alive: true,
+      vitality: 10,
+      maxVitality: 10,
+      gear: 'Flechette Carbine',
+      calmTell: 'watches the lane',
+      panicOrCombatTell: 'brings carbine up fast',
+      dropEvidence: { title: 'Patrol Cipher', detail: 'Shift codes.', itemType: 'note' },
+    },
+  ];
+
+  // Set clock to 5/6 so a failed roll pushes it to 6/6 and MUST fire immediately
+  campaign.clocks[0].filled = campaign.clocks[0].segments - 1;
+  const secondClockBefore = campaign.clocks[1]?.filled ?? 0;
+
+  const plan = parseFreeformAction('search the lockers', campaign);
+  const fail = rollForPlan(plan, campaign, () => 0.95);
+  const clockRes = commitResolvedTurn({
+    campaign,
+    plan,
+    roll: fail.roll,
+    rng: () => 0.2,
+  });
+
+  // Clock fired -> reset to 0, second clock advanced, patrol converged into room, escalation recorded!
+  assert.equal(clockRes.nextCampaign.clocks[0].filled, 0);
+  if (clockRes.nextCampaign.clocks[1]) {
+    assert.equal(clockRes.nextCampaign.clocks[1].filled, secondClockBefore + 1);
+  }
+  assert.ok(clockRes.escalationDeltas.length >= 1, 'Expected maxed clock escalation delta');
+  const locAfterClock = clockRes.nextCampaign.locations.find((l) => l.id === loc.id)!;
+  assert.ok(
+    locAfterClock.npcs.some((n) => n.id === 'npc-clock-patrol'),
+    'Maxed clock should converge armed patrol into player room'
+  );
+
+  // Now test maxed secondary pressure/resolve meter (6/6) -> fires escalation (exit seals when no other armed patrols exist) and resets to 0
+  const meterCamp = makeGrittyCampaign(3030);
+  meterCamp.locations.forEach((l) => {
+    l.npcs = [];
+  });
+  const mLoc = meterCamp.locations.find((l) => l.id === meterCamp.currentLocationId)!;
+  mLoc.connections.forEach((cid) => {
+    mLoc.exitStatus[cid] = 'CLEAR';
+  });
+  meterCamp.secondaryMeter = meterCamp.secondaryMeterMax - 1;
+
+  const mPlan = parseFreeformAction('kick the lantern to kill the lights', meterCamp);
+  const mFail = rollForPlan(mPlan, meterCamp, () => 0.92);
+  const meterRes = commitResolvedTurn({
+    campaign: meterCamp,
+    plan: mPlan,
+    roll: mFail.roll,
+    rng: () => 0.2,
+  });
+
+  assert.equal(meterRes.nextCampaign.secondaryMeter, 0, 'Maxed pressure/resolve meter must reset cleanly to 0 after firing');
+  assert.ok(
+    meterRes.escalationDeltas.some((d) => d.includes('Maxed')),
+    'Expected maxed pressure/resolve escalation delta'
+  );
+  const mLocAfter = meterRes.nextCampaign.locations.find((l) => l.id === mLoc.id)!;
+  assert.ok(
+    Object.values(mLocAfter.exitStatus).includes('LOCKED'),
+    'When no adjacent armed patrol exists, maxed pressure/resolve meter should seal an exit'
+  );
+});
+
+test('honest universal skill mapping routes physical/acrobatic verbs to AGILITY (never WITS), forcing to BRAWN, enduring to GRIT', () => {
+  const campaign = makeGrittyCampaign(4141);
+
+  const agilityMoves = [
+    'do a triple backflip across the room',
+    'backflip past the bench',
+    'somersault over the table',
+    'leap across the trench',
+    'vault the counter',
+    'climb the drainpipe',
+    'dodge behind the crate',
+    'sprint across the floor',
+    'sneak past the archway',
+  ];
+  for (const move of agilityMoves) {
+    const plan = parseFreeformAction(move, campaign);
+    assert.equal(plan.skill, 'agility', `Expected AGILITY for "${move}", got ${plan.skill}`);
+  }
+
+  assert.equal(parseFreeformAction('force open the heavy bronze door', campaign).skill, 'brawn');
+  assert.equal(parseFreeformAction('endure the choking fumes', campaign).skill, 'grit');
+  assert.equal(parseFreeformAction('pick the lock on the grate', campaign).skill, 'craft');
+  assert.equal(parseFreeformAction('bluff the watchman', campaign).skill, 'nerve');
+  assert.equal(parseFreeformAction('spot the hidden mechanism', campaign).skill, 'wits');
+});
+
+test('flashy stunts apply penalties in BOTH Gritty Realism and Pulp & Heroic, break stealth, and provoke armed NPCs', () => {
+  const pulpRuleset =
+    BUILT_IN_RULESETS.find((r) => r.stuntStrictness === 'cinematic') ?? BUILT_IN_RULESETS[1];
+  const reliquary = BUILT_IN_WORLDS.find((w) => w.id === 'sunken-reliquary') ?? BUILT_IN_WORLDS[2];
+  const pulpCamp = createNewCampaign({
+    slotId: 1,
+    playMode: 'visual',
+    character: makeTestCharacter(),
+    world: reliquary,
+    ruleset: pulpRuleset,
+    seed: 5151,
+  });
+
+  const loc = pulpCamp.locations.find((l) => l.id === pulpCamp.currentLocationId)!;
+  loc.npcs = [
+    {
+      id: 'npc-aldous-test',
+      name: 'Brother Aldous',
+      role: 'Cloister Watchman',
+      faction: 'Order of the Tide',
+      disposition: 'wary',
+      threatTag: 'ARMED_GUARD',
+      status: 'ACTIVE',
+      alive: true,
+      vitality: 9,
+      maxVitality: 9,
+      gear: 'Halberd, iron lantern',
+      calmTell: 'sweeps lantern light across the water',
+      panicOrCombatTell: 'levels his halberd across the aisle',
+      dropEvidence: { title: 'Vault Key', detail: 'Opens the reliquary.', itemType: 'key' },
+    },
+  ];
+
+  const stuntPlan = parseFreeformAction('do a triple backflip across the room', pulpCamp);
+  assert.equal(stuntPlan.skill, 'agility');
+  assert.equal(stuntPlan.isStunt, true);
+  assert.equal(stuntPlan.isLoud, true);
+  const stuntChip = stuntPlan.modifiers.find((m) => m.label.includes('Stunt'));
+  assert.ok(stuntChip && stuntChip.value < 0, `Expected negative stunt penalty even in Pulp & Heroic, got ${JSON.stringify(stuntChip)}`);
+
+  // Even on a clean hit, a flashy stunt breaks stealth, exposes you, and provokes the armed watchman
+  const hitRoll = rollForPlan(stuntPlan, pulpCamp, () => 0.99); // high 2d6 / d20 roll
+  const res = commitResolvedTurn({
+    campaign: pulpCamp,
+    plan: stuntPlan,
+    roll: hitRoll.roll,
+    rng: () => 0.2,
+  });
+  const locAfter = res.nextCampaign.locations.find((l) => l.id === loc.id)!;
+  assert.equal(locAfter.noise, 'LOUD');
+  assert.equal(res.nextCampaign.playerCover, 'EXPOSED');
+  assert.equal(locAfter.npcs[0].disposition, 'hostile');
+  assert.ok(res.factCard.npcBeat?.spokenLine, 'Armed watchman must verbally react to a loud stunt');
+});
+
+test('living NPCs react visibly to noisy failures and repeated passes past armed guards instead of standing like statues', () => {
+  const campaign = makeGrittyCampaign(6262);
+  const startLoc = campaign.locations.find((l) => l.id === campaign.currentLocationId)!;
+  const neighborId = startLoc.connections[0];
+  const neighbor = campaign.locations.find((l) => l.id === neighborId)!;
+
+  // 1. Failed search in a room with a wary armed guard shifts them hostile & triggers spoken challenge
+  startLoc.npcs = [
+    {
+      id: 'npc-living-guard',
+      name: 'Sergeant Vane',
+      role: 'Watchman',
+      faction: 'Garrison',
+      disposition: 'wary',
+      threatTag: 'ARMED_GUARD',
+      status: 'ACTIVE',
+      alive: true,
+      vitality: 10,
+      maxVitality: 10,
+      gear: 'Carbine, baton',
+      calmTell: 'scans the hall',
+      panicOrCombatTell: 'raises his carbine fast',
+      dropEvidence: { title: 'Keyring', detail: 'Opens side doors.', itemType: 'key' },
+    },
+  ];
+  const failSearchPlan = parseFreeformAction('search the wall safe', campaign);
+  const failRoll = rollForPlan(failSearchPlan, campaign, () => 0.95);
+  const failRes = commitResolvedTurn({
+    campaign,
+    plan: failSearchPlan,
+    roll: failRoll.roll,
+    rng: () => 0.2,
+  });
+  const startAfterFail = failRes.nextCampaign.locations.find((l) => l.id === startLoc.id)!;
+  assert.equal(startAfterFail.npcs[0].disposition, 'hostile');
+  assert.equal(failRes.nextCampaign.combatState, 'COMBAT');
+  assert.ok(failRes.factCard.npcBeat?.spokenLine?.includes('"'), 'Guard must bark a spoken challenge on noisy failure');
+
+  // 2. Passing back through an already-visited room with a wary armed guard provokes a challenge
+  startLoc.npcs = [];
+  startLoc.exitStatus[neighborId] = 'CLEAR';
+  neighbor.visited = true;
+  neighbor.npcs = [
+    {
+      id: 'npc-repeat-guard',
+      name: 'Lyra Fane',
+      role: 'Vault Sentry',
+      faction: 'Order',
+      disposition: 'wary',
+      threatTag: 'ARMED_GUARD',
+      status: 'ACTIVE',
+      alive: true,
+      vitality: 10,
+      maxVitality: 10,
+      gear: 'Short lance',
+      calmTell: 'watches the arch',
+      panicOrCombatTell: 'levels her lance across the door',
+      dropEvidence: { title: 'Seal', detail: 'Wax seal.', itemType: 'key' },
+    },
+  ];
+  const moveBackPlan = parseFreeformAction(`move to ${neighbor.name}`, campaign);
+  const moveBackRes = commitResolvedTurn({ campaign, plan: moveBackPlan });
+  const neighborAfter = moveBackRes.nextCampaign.locations.find((l) => l.id === neighborId)!;
+  assert.equal(neighborAfter.noise, 'ALERT');
+  assert.equal(neighborAfter.npcs[0].disposition, 'hostile');
+  assert.ok(moveBackRes.factCard.npcBeat?.spokenLine?.includes('Back again'));
+});
+

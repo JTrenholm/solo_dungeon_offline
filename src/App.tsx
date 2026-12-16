@@ -333,12 +333,13 @@ export default function App() {
     );
 
     setIsNarrating(true);
-    const { nextCampaign, factCard, graveyardRecord, soundCue } = commitResolvedTurn({
-      campaign: activeCampaign,
-      plan,
-      roll,
-      acceptDevilsBargain: canApplyBargain,
-    });
+    const { nextCampaign, factCard, graveyardRecord, soundCue, escalationDeltas } =
+      commitResolvedTurn({
+        campaign: activeCampaign,
+        plan,
+        roll,
+        acceptDevilsBargain: canApplyBargain,
+      });
 
     const effectiveModel = settings.localAiEnabled ? settings.localAiModel : 'none';
     const { narrative, source } = await webLlmNarrator.narrateTurn(
@@ -358,7 +359,7 @@ export default function App() {
             ...roll,
             tier: 'mixed' as const,
             devilsBargainUsed: true,
-            summary: `${roll.summary} → Devil's Bargain (Mixed)`,
+            summary: `${roll.summary.replace(/\s*·\s*MISS(?:\s*·\s*CRIT FAIL)?$/, '')} · MIXED (Devil's Bargain)`,
           }
         : roll;
 
@@ -366,7 +367,12 @@ export default function App() {
     if (factCard.devilsBargainCost) deltas.push(`Devil's Bargain (${factCard.devilsBargainCost})`);
     if (factCard.woundDelta) deltas.push(`Wound: ${factCard.woundDelta}`);
     if (factCard.evidenceDropped) deltas.push(`Evidence: ${factCard.evidenceDropped.split(':')[0]}`);
-    if (factCard.offscreenEvent) deltas.push(factCard.offscreenEvent);
+    for (const esc of escalationDeltas) {
+      deltas.push(esc);
+    }
+    if (factCard.offscreenEvent && !escalationDeltas.includes(factCard.offscreenEvent)) {
+      deltas.push(factCard.offscreenEvent);
+    }
     if (nextCampaign.vitality !== activeCampaign.vitality) {
       const diff = nextCampaign.vitality - activeCampaign.vitality;
       deltas.push(`${diff > 0 ? `+${diff}` : diff} ${nextCampaign.ruleset.primaryMeterLabel}`);

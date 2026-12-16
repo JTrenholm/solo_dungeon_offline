@@ -33,7 +33,7 @@ const CALLBACK_ECHO_PATTERNS: RegExp[] = [
 // Scrub any leaked raw internal enum/code tags from prose
 const RAW_CODE_TAG_PATTERNS: RegExp[] = [
   /\s*\([^)]*\b(?:UNARMED[_ ]CIVILIAN|ARMED[_ ]GUARD|IMPROVISED[_ ]DEFENDER|HEAVY[_ ]ENFORCER)\b[^)]*\)/gi,
-  /\b(?:UNARMED_CIVILIAN|ARMED_GUARD|IMPROVISED_DEFENDER|HEAVY_ENFORCER|SOLID_COVER|FRAGILE_COVER|DEATHS_DOOR)\b/g,
+  /\b(?:UNARMED_CIVILIAN|ARMED_GUARD|IMPROVISED_DEFENDER|HEAVY_ENFORCER|UNARMED CIVILIAN|ARMED GUARD|IMPROVISED DEFENDER|HEAVY ENFORCER|SOLID_COVER|FRAGILE_COVER|DEATHS_DOOR)\b/g,
 ];
 
 // Scrub canned Turn-1 mad-lib lines and duplicate "What do you do?" prompts inside story cards
@@ -86,6 +86,7 @@ export function cleanProse(raw: string, currentActionHint?: string): CleanedPros
   // 6. Never allow raw awkward player-input echoes like "You move to i do a..." or `"raw input" pays off`
   text = text.replace(/\bYou (?:try to |attempt to |move to )?i\s+/gi, 'You ');
   text = text.replace(/["“][^"”]{3,80}["”]\s+pays off[^.!?]*[.!?]/gi, '');
+  text = text.replace(/\bwithout tipping your hand\b/gi, 'cleanly');
 
   if (currentActionHint && currentActionHint.trim().length >= 4) {
     const escaped = currentActionHint.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

@@ -210,3 +210,71 @@ test('free observation from cover and natural questions to non-hostile NPCs reso
   assert.equal(bluffPlan.requiresRoll, true, 'Bluffing or threatening must still trigger a Roll Check');
 });
 
+test('instantNarrator varies consecutive move prose, formats hazards grammatically, and never frames flashy stunts as stealthy', () => {
+  const campaign = createNewCampaign({
+    slotId: 1,
+    playMode: 'visual',
+    character: TEST_CHAR,
+    world: BUILT_IN_WORLDS[2],
+    ruleset: BUILT_IN_RULESETS[0],
+    seed: 3131,
+  });
+
+  const baseFact: TurnFactCard = {
+    turn: 2,
+    worldName: campaign.world.name,
+    worldId: campaign.world.id,
+    locationName: 'Flooded Cloister',
+    roomAtmosphere: 'Knee-deep black water laps between moss-slick pillars.',
+    lighting: 'Guttering Wall Sconces',
+    noise: 'QUIET',
+    distance: 'MID',
+    cover: 'Cracked limestone pillar',
+    hazard: 'a sudden waist-high undertow tugging at your knees',
+    combatState: 'EXPLORATION',
+    actionSummary: 'move toward Flooded Cloister',
+    intentKind: 'move',
+    outcomeTier: 'free-action',
+    vitalityNow: 10,
+    maxVitality: 10,
+    secondaryLabel: 'Dread',
+    secondaryNow: 0,
+    secondaryMax: 6,
+    bloodTrailActive: false,
+  };
+
+  const move1 = generateInstantNarration(baseFact, campaign);
+  const move2 = generateInstantNarration(
+    {
+      ...baseFact,
+      turn: 3,
+      locationName: 'Inner Reliquary Vault',
+      lighting: 'Pale Slit-Light Across Bronze Doors',
+      cover: 'Heavy bronze vault door',
+      hazard: 'a snapped iron crowbar and loose flagstones across the vault lip',
+      actionSummary: 'move toward Inner Reliquary Vault',
+    },
+    campaign
+  );
+
+  assert.notEqual(move1.split('.')[0], move2.split('.')[0], 'Consecutive room moves must not repeat identical opening prose');
+  assert.equal(/the a /i.test(move1), false, 'Must never produce double articles like "the a"');
+  assert.equal(/the a /i.test(move2), false, 'Must never produce double articles like "the a"');
+
+  const stuntProse = generateInstantNarration(
+    {
+      ...baseFact,
+      turn: 4,
+      intentKind: 'general',
+      isStunt: true,
+      actionSummary: 'attempt a flashy acrobatic stunt across the open floor',
+      outcomeTier: 'success',
+      noise: 'LOUD',
+    },
+    campaign
+  );
+  assert.equal(/without tipping your hand/i.test(stuntProse), false, 'Stunt prose must never claim stealth');
+  assert.equal(containsRawCodeLeak(stuntProse), false);
+});
+
+

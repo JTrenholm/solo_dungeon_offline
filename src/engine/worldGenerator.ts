@@ -281,10 +281,16 @@ export function generateOpenWorld(
 
   const locations: LocationNode[] = templates.map((tpl, idx) => {
     const id = ids[idx];
-    const light = pick(pool.lightingPool, rng);
-    const coverChoices = shuffle(pool.coverPool, rng).slice(0, 2);
-    const hazardCount = rng() > 0.35 ? 1 : 2;
-    const hazards = shuffle(pool.hazardPool, rng).slice(0, hazardCount);
+    const light = tpl.lighting ?? pool.lightingPool[idx % pool.lightingPool.length];
+    const coverChoices = tpl.cover
+      ? [...tpl.cover]
+      : [
+          pool.coverPool[idx % pool.coverPool.length],
+          pool.coverPool[(idx + 1) % pool.coverPool.length],
+        ];
+    const hazards = tpl.hazard
+      ? [tpl.hazard]
+      : [pool.hazardPool[idx % pool.hazardPool.length]];
     const factionPresence =
       world.factions.length > 0 ? world.factions[idx % world.factions.length] : 'Unclaimed';
 

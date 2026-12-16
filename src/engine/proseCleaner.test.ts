@@ -277,4 +277,36 @@ test('instantNarrator varies consecutive move prose, formats hazards grammatical
   assert.equal(containsRawCodeLeak(stuntProse), false);
 });
 
+test('Turn 1, observation prose, and proseCleaner eliminate dry telemetry checklists and deliver punchy spoken beats', () => {
+  for (const world of BUILT_IN_WORLDS) {
+    const camp = createNewCampaign({
+      slotId: 1,
+      playMode: 'visual',
+      character: TEST_CHAR,
+      world,
+      ruleset: BUILT_IN_RULESETS[0],
+      seed: 5511,
+    });
+    const turn1 = camp.log[0].narrative;
+    assert.equal(/clutches only/i.test(turn1), false, `${world.id} Turn 1 must not print "clutches only" checklist`);
+    assert.equal(/routes branch toward/i.test(turn1), false, `${world.id} Turn 1 must not print "Routes branch toward"`);
+    assert.equal(/\((?:clear|guarded|locked)\)/i.test(turn1), false, `${world.id} Turn 1 must not print parenthetical exit status lists`);
+
+    const watchPlan = parseFreeformAction('watch them', camp);
+    const watchRes = commitResolvedTurn({ campaign: camp, plan: watchPlan });
+    const watchProse = generateInstantNarration(watchRes.factCard, watchRes.nextCampaign);
+    assert.equal(/exits lead toward/i.test(watchProse), false, `${world.id} observation must not print "Exits lead toward"`);
+    assert.equal(/\((?:clear|guarded|locked)\)/i.test(watchProse), false, `${world.id} observation must not print parenthetical exit lists`);
+    assert.ok(watchProse.includes('"'), `${world.id} watching human NPCs should weave an overheard spoken beat`);
+  }
+
+  const telemetryDirty =
+    'You succeed at your move cleanly. You duck beneath the steel arch as oil drips onto your sleeve. Routes branch toward Cargo Hold (clear), Airlock (guarded).';
+  const cleaned = cleanProse(telemetryDirty);
+  assert.equal(/you succeed at your move/i.test(cleaned.text), false);
+  assert.equal(/routes branch toward/i.test(cleaned.text), false);
+  assert.equal(cleaned.valid, true);
+});
+
+
 

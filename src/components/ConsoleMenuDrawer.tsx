@@ -11,6 +11,7 @@ import {
   Sparkles,
   Trash2,
   User,
+  Users,
   X,
 } from 'lucide-react';
 import type {
@@ -25,9 +26,9 @@ import type {
 } from '../types/game';
 import { SKILL_META } from '../worlds/builtInWorlds';
 import { AvatarSvg } from './AvatarSvg';
+import { EntityPortrait } from './EntityPortrait';
 import { PlayBoardSvg } from './PlayBoardSvg';
 import { SettingsAndVaultPanel } from './SettingsAndVaultPanel';
-import { webLlmNarrator } from '../ai/webLlmNarrator';
 import type { ParsedVaultResult } from '../storage/importers';
 import { sfx } from '../audio/sfx';
 
@@ -39,6 +40,7 @@ export const MENU_TABS: Array<{
 }> = [
   { id: 'gear', label: 'Gear', keyHint: 'G', Icon: Backpack },
   { id: 'map', label: 'Map', keyHint: 'M', Icon: MapIcon },
+  { id: 'cast', label: 'Cast', keyHint: 'N', Icon: Users },
   { id: 'character', label: 'Character', keyHint: 'C', Icon: User },
   { id: 'world', label: 'World', keyHint: 'W', Icon: Globe },
   { id: 'settings', label: 'Settings', keyHint: 'S', Icon: Settings },
@@ -59,6 +61,7 @@ interface ConsoleMenuDrawerProps {
   onPrefillAndClose: (phrase: string) => void;
   onInjectWorldEvent: (eventText: string) => void;
   onImportAsset: (result: Extract<ParsedVaultResult, { ok: true }>) => Promise<void> | void;
+  onDeleteCustomWorld?: (worldId: string) => Promise<void> | void;
   onReturnToTitle: () => void;
   roster: CharacterProfile[];
   customWorlds: WorldPreset[];
@@ -148,6 +151,7 @@ export const ConsoleMenuDrawer: React.FC<ConsoleMenuDrawerProps> = ({
   onPrefillAndClose,
   onInjectWorldEvent,
   onImportAsset,
+  onDeleteCustomWorld,
   onReturnToTitle,
   roster,
   customWorlds,
@@ -156,6 +160,7 @@ export const ConsoleMenuDrawer: React.FC<ConsoleMenuDrawerProps> = ({
   const [inspectedLocId, setInspectedLocId] = useState(campaign.currentLocationId);
   const [confirmingUndo, setConfirmingUndo] = useState(false);
   const [twistInput, setTwistInput] = useState('');
+  const [castFilter, setCastFilter] = useState<'ALL' | 'NPC' | 'MONSTER'>('ALL');
 
   const currentLoc = useMemo(
     () =>
@@ -169,11 +174,83 @@ export const ConsoleMenuDrawer: React.FC<ConsoleMenuDrawerProps> = ({
     [campaign.locations, inspectedLocId, currentLoc]
   );
 
-  const allNpcs = useMemo(() => {
-    return campaign.locations.flatMap((loc) =>
-      loc.npcs.map((npc) => ({ npc, locationName: loc.name, visited: loc.visited || loc.discovered }))
+  // Strict Fog-of-War Cast Roster: ONLY entities actually encountered, spotted in visited rooms, or heard via concrete rumor
+  const knownCast = useMemo(() => {
+    const entries = campaign.locations.flatMap((loc) =>
+      loc.npcs
+        .filter(
+          (npc) =>
+            npc.encountered === true ||
+            loc.visited === true ||
+            npc.status === 'DEAD' ||
+            npc.status === 'FLED'
+        )
+        .map((npc) => {
+          const isHere =
+            loc.id === currentLoc.id && npc.status !== 'FLED' && !npc.heardRumor;
+          const locationLabel = isHere
+            ? `Here — ${loc.name}`
+            : npc.fledToRoomName
+              ? `Fled toward ${npc.fledToRoomName}`
+              : npc.status === 'FLED'
+                ? `Fled toward ${loc.name}`
+                : npc.heardRumor && !npc.lastKnownRoomName
+                  ? 'Location Unknown'
+                  : npc.lastKnownRoomName
+                    ? `Last seen: ${npc.lastKnownRoomName}`
+                    : loc.visited
+                      ? `Last seen: ${loc.name}`
+                      : 'Location Unknown';
+
+          const statusLabel =
+            npc.status === 'DEAD'
+              ? 'Dead'
+              : npc.status === 'CAPTIVE'
+                ? 'Captive'
+                : npc.vitality < npc.maxVitality
+                  ? `Wounded (${npc.vitality}/${npc.maxVitality})`
+                  : 'Alive';
+
+          const isMonster = npc.entityType === 'MONSTER';
+          const facts =
+            npc.discoveredFacts && npc.discoveredFacts.length > 0
+              ? npc.discoveredFacts
+              : !npc.heardRumor
+                ? [
+                    isMonster
+                      ? `Observed trait: ${npc.traits?.[0] ?? npc.gear}`
+                      : `Spotted carrying: ${npc.gear}`,
+                  ]
+                : ['Mentioned in local chatter — no direct sighting yet.'];
+
+          return {
+            npc,
+            isHere,
+            isMonster,
+            locationLabel,
+            statusLabel,
+            facts,
+          };
+        })
     );
-  }, [campaign.locations]);
+
+    // Sort: present in room first, then monsters/alive, then dead
+    return entries.sort((a, b) => {
+      if (a.isHere !== b.isHere) return a.isHere ? -1 : 1;
+      const aDead = a.npc.status === 'DEAD' ? 1 : 0;
+      const bDead = b.npc.status === 'DEAD' ? 1 : 0;
+      if (aDead !== bDead) return aDead - bDead;
+      if (a.isMonster !== b.isMonster) return a.isMonster ? -1 : 1;
+      return a.npc.name.localeCompare(b.npc.name);
+    });
+  }, [campaign.locations, currentLoc.id]);
+
+  const filteredCast = useMemo(() => {
+    if (castFilter === 'ALL') return knownCast;
+    return knownCast.filter((entry) =>
+      castFilter === 'MONSTER' ? entry.isMonster : !entry.isMonster
+    );
+  }, [knownCast, castFilter]);
 
   const uncollectedDropsHere = useMemo(
     () => currentLoc.droppedLoot.filter((d) => !d.collected),
@@ -264,10 +341,10 @@ export const ConsoleMenuDrawer: React.FC<ConsoleMenuDrawerProps> = ({
           </button>
         </div>
 
-        {/* 5-Tab Bar */}
+        {/* 6-Tab Bar */}
         <nav
           aria-label="Menu sections"
-          className="grid grid-cols-5 border-b px-2 py-1.5 gap-1 shrink-0"
+          className="grid grid-cols-6 border-b px-1.5 py-1.5 gap-1 shrink-0"
           style={{ borderColor: 'var(--pg-border-subtle)', backgroundColor: 'var(--pg-bg)' }}
         >
           {MENU_TABS.map(({ id, label, keyHint, Icon }) => {
@@ -297,7 +374,10 @@ export const ConsoleMenuDrawer: React.FC<ConsoleMenuDrawerProps> = ({
         </nav>
 
         {/* Scrollable Active Tab Body */}
-        <div className="flex-1 overflow-y-auto px-4 py-4 space-y-5">
+        <div
+          className="flex-1 overflow-y-auto px-4 pt-4 pb-24 space-y-5"
+          data-testid="console-menu-scroll-body"
+        >
           {/* TAB 1: GEAR */}
           {activeTab === 'gear' && (
             <div className="space-y-5">
@@ -433,9 +513,9 @@ export const ConsoleMenuDrawer: React.FC<ConsoleMenuDrawerProps> = ({
             );
             const isCurrent = inspectedLoc.id === campaign.currentLocationId;
             const isKnown = inspectedLoc.discovered || inspectedLoc.visited || isCurrent;
-            const knownNpcs = isKnown
+            const knownNpcs = inspectedLoc.visited || isCurrent
               ? inspectedLoc.npcs.filter((n) => n.status !== 'FLED')
-              : [];
+              : inspectedLoc.npcs.filter((n) => n.encountered === true && !n.heardRumor && n.status !== 'FLED');
             const exitStatusFromHere = currentLoc.exitStatus[inspectedLoc.id];
 
             return (
@@ -535,7 +615,174 @@ export const ConsoleMenuDrawer: React.FC<ConsoleMenuDrawerProps> = ({
             );
           })()}
 
-          {/* TAB 3: CHARACTER + CONFIRMED UNDO */}
+          {/* TAB 3: CAST & FOES (STRICT FOG-OF-WAR NPCS + MONSTERS) */}
+          {activeTab === 'cast' && (
+            <div className="space-y-4" data-testid="cast-tab-panel">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <h3 className="text-xs font-mono uppercase tracking-wider" style={{ color: 'var(--pg-text-muted)' }}>
+                    Known Cast & Foes ({knownCast.length})
+                  </h3>
+                  <p className="text-[11px] mt-0.5" style={{ color: 'var(--pg-text-muted)' }}>
+                    Only figures and creatures you have encountered, spotted, or heard concrete intel about.
+                  </p>
+                </div>
+                {knownCast.length > 0 && (
+                  <div className="flex items-center gap-1">
+                    {(['ALL', 'NPC', 'MONSTER'] as const).map((filterKey) => {
+                      const active = castFilter === filterKey;
+                      const label =
+                        filterKey === 'ALL'
+                          ? 'All'
+                          : filterKey === 'NPC'
+                            ? 'NPCs'
+                            : 'Monsters';
+                      return (
+                        <button
+                          key={filterKey}
+                          type="button"
+                          onClick={() => {
+                            sfx.playClick(1.04);
+                            setCastFilter(filterKey);
+                          }}
+                          className="min-h-[30px] px-2.5 rounded-lg border text-[11px] font-medium transition-colors"
+                          style={{
+                            backgroundColor: active ? 'var(--pg-accent)' : 'var(--pg-bg)',
+                            color: active ? 'var(--pg-accent-fg)' : 'var(--pg-text-muted)',
+                            borderColor: active ? 'var(--pg-accent)' : 'var(--pg-border-subtle)',
+                          }}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {filteredCast.length === 0 ? (
+                <div
+                  className="rounded-xl border p-4 text-xs leading-relaxed"
+                  style={{
+                    backgroundColor: 'var(--pg-bg)',
+                    borderColor: 'var(--pg-border-subtle)',
+                    color: 'var(--pg-text-muted)',
+                  }}
+                >
+                  {castFilter === 'MONSTER'
+                    ? 'No creatures or monsters encountered yet. Explore adjacent sectors or talk to locals for rumors.'
+                    : 'No encountered figures match this filter yet.'}
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {filteredCast.map(({ npc, isHere, isMonster, locationLabel, statusLabel, facts }) => {
+                    const statusColor =
+                      npc.status === 'DEAD'
+                        ? 'var(--pg-danger)'
+                        : npc.vitality < npc.maxVitality
+                          ? 'var(--pg-warning)'
+                          : 'var(--pg-success)';
+
+                    const attitudeOrThreatText = isMonster
+                      ? `Threat: ${npc.threatLevel ?? 'MODERATE'}`
+                      : npc.disposition.charAt(0).toUpperCase() + npc.disposition.slice(1);
+
+                    const attitudeOrThreatColor = isMonster
+                      ? npc.threatLevel === 'APEX' || npc.threatLevel === 'HIGH'
+                        ? 'var(--pg-danger)'
+                        : 'var(--pg-warning)'
+                      : npc.disposition === 'allied'
+                        ? 'var(--pg-success)'
+                        : npc.disposition === 'hostile'
+                          ? 'var(--pg-danger)'
+                          : npc.disposition === 'wary'
+                            ? 'var(--pg-warning)'
+                            : 'var(--pg-text-muted)';
+
+                    return (
+                      <article
+                        key={npc.id}
+                        data-testid={isMonster ? 'cast-card-monster' : 'cast-card-npc'}
+                        className="rounded-xl border p-3 space-y-2.5"
+                        style={{
+                          backgroundColor: 'var(--pg-bg)',
+                          borderColor: isHere ? 'var(--pg-border)' : 'var(--pg-border-subtle)',
+                          opacity: npc.status === 'DEAD' ? 0.78 : 1,
+                        }}
+                      >
+                        <div className="flex items-start gap-3">
+                          <EntityPortrait entity={npc} size={52} variant="card" />
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="font-semibold text-sm truncate">{npc.name}</div>
+                              <span
+                                className="font-mono text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded border shrink-0"
+                                style={{
+                                  borderColor: isMonster ? 'var(--pg-danger)' : 'var(--pg-border)',
+                                  color: isMonster ? 'var(--pg-danger)' : 'var(--pg-accent)',
+                                  backgroundColor: 'var(--pg-surface)',
+                                }}
+                              >
+                                {isMonster ? 'MONSTER' : 'NPC'}
+                              </span>
+                            </div>
+
+                            <div className="text-xs truncate" style={{ color: 'var(--pg-text-muted)' }}>
+                              {isMonster ? npc.species ?? npc.role : npc.role}
+                              {!isMonster && npc.faction ? ` · ${npc.faction}` : ''}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-mono">
+                              <span style={{ color: statusColor }}>{statusLabel}</span>
+                              <span style={{ color: 'var(--pg-border)' }}>·</span>
+                              <span style={{ color: attitudeOrThreatColor }}>
+                                {attitudeOrThreatText}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div
+                          className="text-[11px] font-mono px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2"
+                          style={{
+                            backgroundColor: 'var(--pg-surface)',
+                            borderColor: 'var(--pg-border-subtle)',
+                            color: isHere ? 'var(--pg-accent)' : 'var(--pg-text-muted)',
+                          }}
+                        >
+                          <span className="truncate">{locationLabel}</span>
+                          {npc.heardRumor && !npc.lastKnownRoomName && (
+                            <span className="uppercase text-[9px] tracking-wider shrink-0">
+                              Rumor Only
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="space-y-1 pt-0.5">
+                          <div
+                            className="text-[10px] font-mono uppercase tracking-wider"
+                            style={{ color: 'var(--pg-text-muted)' }}
+                          >
+                            What You Know
+                          </div>
+                          <ul className="space-y-1 text-xs leading-snug">
+                            {facts.map((fact, idx) => (
+                              <li key={`${npc.id}-fact-${idx}`} className="flex items-start gap-1.5">
+                                <span style={{ color: 'var(--pg-accent)' }}>•</span>
+                                <span>{fact}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 4: CHARACTER + CONFIRMED UNDO */}
           {activeTab === 'character' && (
             <div className="space-y-5">
               <div className="flex items-center gap-3.5">
@@ -567,7 +814,7 @@ export const ConsoleMenuDrawer: React.FC<ConsoleMenuDrawerProps> = ({
                         {sk.label}
                       </span>
                       <span className="text-sm font-mono font-bold tabular-nums">
-                        {campaign.character.skills[sk.key]}
+                        {campaign.character.skills[sk.key]}%
                       </span>
                     </div>
                   ))}
@@ -749,48 +996,34 @@ export const ConsoleMenuDrawer: React.FC<ConsoleMenuDrawerProps> = ({
                 </div>
               </section>
 
-              {/* NPC Dossier */}
+              {/* Cast & Foes Quick Link (Strict Fog-of-War lives in Cast tab) */}
               <section className="space-y-2">
-                <h3 className="text-xs font-mono uppercase tracking-wider" style={{ color: 'var(--pg-text-muted)' }}>
-                  NPC Dossier (Zero Plot Armor)
-                </h3>
-                <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
-                  {allNpcs
-                    .filter((item) => item.visited || item.npc.status !== 'ACTIVE')
-                    .map(({ npc, locationName }) => (
-                      <div
-                        key={npc.id}
-                        className="rounded-xl border px-3 py-2 text-xs space-y-0.5"
-                        style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border-subtle)' }}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold truncate">
-                            {npc.name}{' '}
-                            <span className="font-normal" style={{ color: 'var(--pg-text-muted)' }}>
-                              · {npc.role}
-                            </span>
-                          </span>
-                          <span
-                            className="font-mono text-[10px] uppercase shrink-0"
-                            style={{
-                              color:
-                                npc.status === 'DEAD'
-                                  ? 'var(--pg-danger)'
-                                  : npc.disposition === 'allied'
-                                    ? 'var(--pg-success)'
-                                    : npc.disposition === 'hostile'
-                                      ? 'var(--pg-danger)'
-                                      : 'var(--pg-text-muted)',
-                            }}
-                          >
-                            {npc.status === 'ACTIVE' ? npc.disposition : npc.status}
-                          </span>
-                        </div>
-                        <div className="text-[11px]" style={{ color: 'var(--pg-text-muted)' }}>
-                          {locationName} · {npc.gear}
-                        </div>
-                      </div>
-                    ))}
+                <div
+                  className="rounded-xl border px-3 py-2.5 flex items-center justify-between gap-2"
+                  style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border-subtle)' }}
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold">Cast & Foes Dossier</div>
+                    <div className="text-[11px]" style={{ color: 'var(--pg-text-muted)' }}>
+                      {knownCast.filter((e) => !e.isMonster).length} NPCs ·{' '}
+                      {knownCast.filter((e) => e.isMonster).length} Monsters encountered
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sfx.playClick(1.04);
+                      onSelectTab('cast');
+                    }}
+                    className="min-h-[34px] px-3 rounded-lg border text-xs font-medium shrink-0"
+                    style={{
+                      backgroundColor: 'var(--pg-surface)',
+                      borderColor: 'var(--pg-border)',
+                      color: 'var(--pg-accent)',
+                    }}
+                  >
+                    Open Cast (N)
+                  </button>
                 </div>
               </section>
 
@@ -861,41 +1094,13 @@ export const ConsoleMenuDrawer: React.FC<ConsoleMenuDrawerProps> = ({
               playMode={campaign.playMode}
               onTogglePlayMode={onTogglePlayMode}
               onImportAsset={onImportAsset}
+              onDeleteCustomWorld={onDeleteCustomWorld}
               roster={roster}
               customWorlds={customWorlds}
               customRulesets={customRulesets}
             />
           )}
         </div>
-
-        {/* Crisp Storyteller Status Line inside Menu */}
-        {(() => {
-          const localAiReady =
-            settings.localAiEnabled &&
-            (settings.localAiStatus === 'ready' ||
-              (settings.localAiModel !== 'none' &&
-                webLlmNarrator.getLoadedModelId() === settings.localAiModel));
-          return (
-            <button
-              type="button"
-              onClick={() => {
-                sfx.playClick();
-                onSelectTab('settings');
-              }}
-              data-testid="menu-storyteller-status"
-              className="px-4 py-1.5 border-t text-left text-[11px] font-mono truncate shrink-0 transition-colors"
-              style={{
-                borderColor: 'var(--pg-border-subtle)',
-                backgroundColor: 'var(--pg-surface)',
-                color: localAiReady ? 'var(--pg-success)' : 'var(--pg-text-muted)',
-              }}
-            >
-              {localAiReady
-                ? 'Storyteller: Local AI (Offline Ready)'
-                : 'Storyteller: Scripted Fallback — Download Local AI for Full Freeform Story'}
-            </button>
-          );
-        })()}
 
         {/* Minimal Footer: Return to Title + Keyboard Hint */}
         <div
@@ -916,7 +1121,7 @@ export const ConsoleMenuDrawer: React.FC<ConsoleMenuDrawerProps> = ({
             Save & Exit to Title
           </button>
           <span className="hidden sm:inline text-[10px] font-mono" style={{ color: 'var(--pg-text-muted)' }}>
-            G·M·C·W·S · Esc close
+            G·M·N·C·W·S · Esc close
           </span>
         </div>
       </div>

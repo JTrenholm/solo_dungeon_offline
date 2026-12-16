@@ -33,6 +33,7 @@ import {
   type ParsedVaultResult,
   type VaultAssetKind,
 } from '../storage/importers';
+import { isBuiltInWorldId } from '../storage/db';
 
 export const PALETTE_OPTIONS: Array<{
   id: PaletteId;
@@ -79,6 +80,7 @@ interface SettingsAndVaultPanelProps {
   playMode?: PlayMode;
   onTogglePlayMode?: () => void;
   onImportAsset?: (result: Extract<ParsedVaultResult, { ok: true }>) => Promise<void> | void;
+  onDeleteCustomWorld?: (worldId: string) => Promise<void> | void;
   roster?: CharacterProfile[];
   customWorlds?: WorldPreset[];
   customRulesets?: RulesetConfig[];
@@ -91,6 +93,7 @@ export const SettingsAndVaultPanel: React.FC<SettingsAndVaultPanelProps> = ({
   playMode,
   onTogglePlayMode,
   onImportAsset,
+  onDeleteCustomWorld,
   roster = [],
   customWorlds = [],
   customRulesets = [],
@@ -108,7 +111,10 @@ export const SettingsAndVaultPanel: React.FC<SettingsAndVaultPanelProps> = ({
   const [vaultKind, setVaultKind] = useState<VaultAssetKind>('character');
   const [pasteJson, setPasteJson] = useState('');
   const [vaultFeedback, setVaultFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [confirmDeleteWorldId, setConfirmDeleteWorldId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const deletableCustomWorlds = customWorlds.filter((w) => !isBuiltInWorldId(w.id));
 
   useEffect(() => {
     setWebGpuAvailable(webLlmNarrator.isWebGpuSupported());
@@ -296,7 +302,7 @@ export const SettingsAndVaultPanel: React.FC<SettingsAndVaultPanelProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 pb-24" data-testid="settings-vault-panel">
       {/* 1. 5 Instant Offline Color Palettes */}
       <section>
         <h3 className="text-xs font-mono uppercase tracking-wider mb-2.5" style={{ color: 'var(--pg-text-muted)' }}>
@@ -407,6 +413,121 @@ export const SettingsAndVaultPanel: React.FC<SettingsAndVaultPanelProps> = ({
           </div>
         </div>
 
+        {/* Dice Mode: 3D Virtual d100 vs Roll My Own Physical Dice */}
+        <div className="space-y-1.5">
+          <div>
+            <div className="text-xs font-semibold">Dice Mode</div>
+            <div className="text-[11px]" style={{ color: 'var(--pg-text-muted)' }}>
+              Roll animated 3D percentile dice or enter your own physical d100 roll
+            </div>
+          </div>
+          <div
+            className="grid grid-cols-1 sm:grid-cols-2 rounded-lg border p-0.5 gap-0.5"
+            style={{ borderColor: 'var(--pg-border)', backgroundColor: 'var(--pg-bg)' }}
+          >
+            <button
+              type="button"
+              data-testid="settings-dice-mode-virtual"
+              onClick={() => {
+                sfx.playClick();
+                onUpdateSettings({ ...settings, diceMode: 'virtual-3d' });
+              }}
+              className="min-h-[34px] px-2.5 rounded-md text-[11px] font-semibold"
+              style={{
+                backgroundColor:
+                  (settings.diceMode ?? 'virtual-3d') === 'virtual-3d'
+                    ? 'var(--pg-accent)'
+                    : 'transparent',
+                color:
+                  (settings.diceMode ?? 'virtual-3d') === 'virtual-3d'
+                    ? 'var(--pg-accent-fg)'
+                    : 'var(--pg-text-muted)',
+              }}
+            >
+              3D Virtual d100
+            </button>
+            <button
+              type="button"
+              data-testid="settings-dice-mode-physical"
+              onClick={() => {
+                sfx.playClick();
+                onUpdateSettings({ ...settings, diceMode: 'physical' });
+              }}
+              className="min-h-[34px] px-2.5 rounded-md text-[11px] font-semibold"
+              style={{
+                backgroundColor:
+                  settings.diceMode === 'physical' ? 'var(--pg-accent)' : 'transparent',
+                color:
+                  settings.diceMode === 'physical'
+                    ? 'var(--pg-accent-fg)'
+                    : 'var(--pg-text-muted)',
+              }}
+            >
+              Roll My Own Dice (Physical)
+            </button>
+          </div>
+        </div>
+
+        {/* Devil's Bargains Toggle (OFF by default) */}
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <div className="text-xs font-semibold">Devil&apos;s Bargains</div>
+            <div className="text-[11px]" style={{ color: 'var(--pg-text-muted)' }}>
+              Offer a costly bargain on failed rolls to scrape by as Mixed
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="settings-devils-bargains-toggle"
+            aria-pressed={settings.devilsBargainsEnabled === true}
+            onClick={() => {
+              sfx.playClick();
+              onUpdateSettings({
+                ...settings,
+                devilsBargainsEnabled: !settings.devilsBargainsEnabled,
+              });
+            }}
+            className="min-h-[36px] px-3 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0"
+            style={{
+              backgroundColor: settings.devilsBargainsEnabled ? 'var(--pg-accent)' : 'var(--pg-bg)',
+              color: settings.devilsBargainsEnabled ? 'var(--pg-accent-fg)' : 'var(--pg-text)',
+              borderColor: settings.devilsBargainsEnabled ? 'var(--pg-accent)' : 'var(--pg-border)',
+            }}
+          >
+            {settings.devilsBargainsEnabled ? 'Bargains ON' : 'OFF'}
+          </button>
+        </div>
+
+        {/* Show Brain Trace Toggle (OFF by default) */}
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <div className="text-xs font-semibold">Show Brain Trace</div>
+            <div className="text-[11px]" style={{ color: 'var(--pg-text-muted)' }}>
+              Show a compact collapsible 1-line debug readout at the bottom of each turn card
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="settings-brain-trace-toggle"
+            aria-pressed={settings.showBrainTrace === true}
+            onClick={() => {
+              sfx.playClick();
+              onUpdateSettings({
+                ...settings,
+                showBrainTrace: !settings.showBrainTrace,
+              });
+            }}
+            className="min-h-[36px] px-3 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0"
+            style={{
+              backgroundColor: settings.showBrainTrace ? 'var(--pg-accent)' : 'var(--pg-bg)',
+              color: settings.showBrainTrace ? 'var(--pg-accent-fg)' : 'var(--pg-text)',
+              borderColor: settings.showBrainTrace ? 'var(--pg-accent)' : 'var(--pg-border)',
+            }}
+          >
+            {settings.showBrainTrace ? 'Trace ON' : 'OFF'}
+          </button>
+        </div>
+
         {/* Instant Roll Toggle */}
         <div className="flex items-center justify-between gap-3">
           <div>
@@ -488,29 +609,31 @@ export const SettingsAndVaultPanel: React.FC<SettingsAndVaultPanelProps> = ({
           </span>
         </div>
 
-        {/* Crisp Storyteller Status Line */}
+        {/* Active Narrator Mode Switch + Live Status */}
         <div
-          data-testid="storyteller-status-line"
-          className="rounded-xl border px-3 py-2 text-xs leading-snug"
+          className="rounded-xl border p-3 flex flex-wrap items-center justify-between gap-3"
           style={{
             backgroundColor: 'var(--pg-bg)',
             borderColor: settings.localAiEnabled && isModelReady ? 'var(--pg-success)' : 'var(--pg-border)',
-            color: settings.localAiEnabled && isModelReady ? 'var(--pg-success)' : 'var(--pg-text)',
           }}
         >
-          {settings.localAiEnabled && isModelReady
-            ? 'Storyteller: Local AI (Offline Ready)'
-            : 'Storyteller: Scripted Fallback — Download Local AI for Full Freeform Story'}
-        </div>
-
-        {/* Instant / Local AI Mode Switch */}
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs" style={{ color: 'var(--pg-text-muted)' }}>
-            Active Narrator
-          </span>
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-semibold">Active Narrator</div>
+            <div
+              data-testid="storyteller-status-line"
+              className="text-[11px] leading-snug mt-0.5"
+              style={{
+                color: settings.localAiEnabled && isModelReady ? 'var(--pg-success)' : 'var(--pg-text-muted)',
+              }}
+            >
+              {settings.localAiEnabled && isModelReady
+                ? 'Local AI active (Offline Ready)'
+                : 'Instant Mode active — download a local model below for offline AI prose'}
+            </div>
+          </div>
           <div
-            className="inline-flex rounded-lg border p-0.5"
-            style={{ borderColor: 'var(--pg-border)', backgroundColor: 'var(--pg-bg)' }}
+            className="inline-flex rounded-lg border p-0.5 shrink-0"
+            style={{ borderColor: 'var(--pg-border)', backgroundColor: 'var(--pg-surface)' }}
           >
             <button
               type="button"
@@ -775,6 +898,117 @@ export const SettingsAndVaultPanel: React.FC<SettingsAndVaultPanelProps> = ({
             </div>
           )}
         </div>
+
+        {/* Saved Custom Worlds Manager (never lists built-in worlds as deletable) */}
+        {vaultKind === 'world' && (
+          <div
+            className="pt-3 border-t space-y-2"
+            style={{ borderColor: 'var(--pg-border-subtle)' }}
+            data-testid="vault-custom-worlds-list"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className="text-[11px] font-mono uppercase tracking-wider"
+                style={{ color: 'var(--pg-text-muted)' }}
+              >
+                Saved Custom Worlds ({deletableCustomWorlds.length})
+              </span>
+              <span className="text-[10px] font-mono" style={{ color: 'var(--pg-text-muted)' }}>
+                Built-ins protected
+              </span>
+            </div>
+            {deletableCustomWorlds.length === 0 ? (
+              <p className="text-[11px]" style={{ color: 'var(--pg-text-muted)' }}>
+                No custom or imported worlds saved yet.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {deletableCustomWorlds.map((world) => {
+                  const confirming = confirmDeleteWorldId === world.id;
+                  return (
+                    <div
+                      key={world.id}
+                      data-testid={`vault-custom-world-row-${world.id}`}
+                      className="rounded-xl border px-3 py-2 flex items-center justify-between gap-2.5"
+                      style={{
+                        backgroundColor: 'var(--pg-bg)',
+                        borderColor: confirming ? 'var(--pg-danger)' : 'var(--pg-border-subtle)',
+                      }}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold truncate">{world.name}</div>
+                        <div className="text-[10px] truncate" style={{ color: 'var(--pg-text-muted)' }}>
+                          {world.era} · {world.tone}
+                          {world.customRooms?.length ? ` · ${world.customRooms.length} rooms` : ''}
+                        </div>
+                      </div>
+                      {onDeleteCustomWorld && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {confirming ? (
+                            <>
+                              <button
+                                type="button"
+                                data-testid={`vault-confirm-delete-world-${world.id}`}
+                                onClick={async () => {
+                                  sfx.playDangerPulse();
+                                  await onDeleteCustomWorld(world.id);
+                                  setConfirmDeleteWorldId(null);
+                                  setVaultFeedback({
+                                    ok: true,
+                                    text: `Deleted custom world "${world.name}".`,
+                                  });
+                                }}
+                                className="min-h-[28px] px-2.5 rounded-md text-[11px] font-semibold"
+                                style={{
+                                  backgroundColor: 'var(--pg-danger)',
+                                  color: '#ffffff',
+                                }}
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  sfx.playClick(0.95);
+                                  setConfirmDeleteWorldId(null);
+                                }}
+                                className="min-h-[28px] px-2 rounded-md border text-[11px]"
+                                style={{
+                                  borderColor: 'var(--pg-border)',
+                                  color: 'var(--pg-text-muted)',
+                                }}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              data-testid={`vault-delete-world-${world.id}`}
+                              aria-label={`Delete custom world ${world.name}`}
+                              onClick={() => {
+                                sfx.playClick(0.92);
+                                setConfirmDeleteWorldId(world.id);
+                              }}
+                              className="min-h-[28px] px-2 rounded-md border inline-flex items-center gap-1 text-[11px]"
+                              style={{
+                                borderColor: 'var(--pg-border)',
+                                color: 'var(--pg-danger)',
+                              }}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Delete?</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {/* 5. PWA Install */}

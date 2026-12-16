@@ -6,6 +6,13 @@ import type {
   RulesetConfig,
   WorldPreset,
 } from '../types/game';
+import {
+  migrateLegacySkills,
+  normalizeStartingVitality,
+} from '../engine/scaleMigration';
+import { BUILT_IN_WORLDS } from '../worlds/builtInWorlds';
+
+const BUILT_IN_WORLD_IDS = new Set<string>(BUILT_IN_WORLDS.map((w) => w.id));
 
 const DB_NAME = 'pocket-grimoire-db';
 const DB_VERSION = 1;
@@ -25,6 +32,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sfxEnabled: true,
   sfxVolume: 0.65,
   pacing: 'cinematic',
+  diceMode: 'virtual-3d',
+  devilsBargainsEnabled: false,
+  showBrainTrace: false,
   instantRoll: false,
   localAiEnabled: false,
   localAiModel: 'Llama-3.2-1B-Instruct-q4f16_1-MLC',
@@ -121,7 +131,12 @@ export async function deleteCampaign(slotId: 1 | 2 | 3): Promise<void> {
 export async function getRoster(): Promise<CharacterProfile[]> {
   try {
     const items = await runTx<CharacterProfile[]>(STORES.roster, 'readonly', (s) => s.getAll());
-    return items.sort((a, b) => b.createdAt - a.createdAt);
+    return items
+      .map((char) => {
+        const { skills, migrated } = migrateLegacySkills(char.skills);
+        return migrated ? { ...char, skills } : char;
+      })
+      .sort((a, b) => b.createdAt - a.createdAt);
   } catch {
     return [];
   }
@@ -164,15 +179,28 @@ export async function saveCustomWorld(world: WorldPreset): Promise<void> {
   await runTx(STORES.customWorlds, 'readwrite', (s) => s.put({ ...world, isCustom: true }));
 }
 
-export async function deleteCustomWorld(id: string): Promise<void> {
-  await runTx(STORES.customWorlds, 'readwrite', (s) => s.delete(id));
+export function isBuiltInWorldId(worldId: string): boolean {
+  return BUILT_IN_WORLD_IDS.has(worldId);
+}
+
+export async function deleteCustomWorld(worldId: string): Promise<boolean> {
+  if (!worldId || BUILT_IN_WORLD_IDS.has(worldId)) {
+    return false;
+  }
+  await runTx(STORES.customWorlds, 'readwrite', (s) => s.delete(worldId));
+  return true;
 }
 
 // --- Custom Rulesets ---
 
 export async function getCustomRulesets(): Promise<RulesetConfig[]> {
   try {
-    return await runTx<RulesetConfig[]>(STORES.customRulesets, 'readonly', (s) => s.getAll());
+    const items = await runTx<RulesetConfig[]>(STORES.customRulesets, 'readonly', (s) => s.getAll());
+    return items.map((rs) => ({
+      ...rs,
+      diceSystem: 'd100',
+      startingVitality: normalizeStartingVitality(rs.startingVitality),
+    }));
   } catch {
     return [];
   }

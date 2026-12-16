@@ -36,10 +36,13 @@ const RAW_CODE_TAG_PATTERNS: RegExp[] = [
   /\b(?:UNARMED_CIVILIAN|ARMED_GUARD|IMPROVISED_DEFENDER|HEAVY_ENFORCER|UNARMED CIVILIAN|ARMED GUARD|IMPROVISED DEFENDER|HEAVY ENFORCER|SOLID_COVER|FRAGILE_COVER|DEATHS_DOOR)\b/g,
 ];
 
-// Scrub canned Turn-1 mad-lib lines and duplicate "What do you do?" prompts inside story cards
+// Scrub canned Turn-1 mad-lib lines, dry mechanical checklists, and duplicate "What do you do?" prompts
 const CANNED_PROMPT_PATTERNS: RegExp[] = [
   /Your goal\s*[—–-]\s*["“][^"”]+["”]\s*[—–-]\s*starts now[^.!?]*[.!?]/gi,
   /\bWhat (?:do|will) you do(?: next)?\s*\?/gi,
+  /\b(?:Routes branch toward|Exits lead toward)\b[^.!?]*\((?:clear|guarded|locked)\)[^.!?]*[.!?]/gi,
+  /\bYou succeed at your move[^.!?]*[.!?]/gi,
+  /\bYou fail at your move[^.!?]*[.!?]/gi,
 ];
 
 export interface CleanedProseResult {

@@ -18,6 +18,7 @@ interface SettingsModalProps {
   customRulesets?: RulesetConfig[];
   onUpdate: (next: AppSettings) => void;
   onImportAsset?: (result: Extract<ParsedVaultResult, { ok: true }>) => Promise<void> | void;
+  onDeleteCustomWorld?: (worldId: string) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -29,6 +30,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   customRulesets,
   onUpdate,
   onImportAsset,
+  onDeleteCustomWorld,
   onClose,
 }) => {
   useEffect(() => {
@@ -57,7 +59,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }}
     >
       <div
-        className="pg-animate-in w-full max-w-xl max-h-[88vh] overflow-y-auto rounded-2xl border p-5 sm:p-6 shadow-2xl"
+        className="pg-animate-in w-full max-w-xl max-h-[88vh] overflow-y-auto rounded-2xl border p-5 sm:p-6 pb-24 shadow-2xl"
         style={{
           backgroundColor: 'var(--pg-surface)',
           borderColor: 'var(--pg-border)',
@@ -98,6 +100,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           settings={settings}
           onUpdateSettings={onUpdate}
           onImportAsset={onImportAsset}
+          onDeleteCustomWorld={onDeleteCustomWorld}
           roster={roster}
           customWorlds={customWorlds}
           customRulesets={customRulesets}

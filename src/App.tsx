@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import type {
-  ActionStance,
   AppSettings,
   CampaignState,
   CharacterProfile,
+  DiceMode,
   GraveyardRecord,
   PaletteId,
   ParsedActionPlan,
   RulesetConfig,
-  SkillKey,
   TurnLogEntry,
   WorldPreset,
   WoundEntry,
@@ -16,6 +15,7 @@ import type {
 import {
   DEFAULT_SETTINGS,
   deleteCampaign,
+  deleteCustomWorld,
   getAllCampaigns,
   getCustomRulesets,
   getCustomWorlds,
@@ -31,12 +31,24 @@ import {
 } from './storage/db';
 import type { ParsedVaultResult } from './storage/importers';
 import { sfx } from './audio/sfx';
-import { createNewCampaign } from './engine/worldGenerator';
-import { overridePlanSkill, parseFreeformAction } from './engine/intentParser';
+import { createNewCampaign, sanitizeCampaignInventory } from './engine/worldGenerator';
+import {
+  migrateLegacySkills,
+  migrateLegacyVitality,
+  normalizeStartingVitality,
+} from './engine/scaleMigration';
+import {
+  buildTaggedInventory,
+  ensureNpcStateMachine,
+  hydrateLocationObjects,
+  sanitizeNoOrPlaceholder,
+} from './engine/entityAndItemState';
+import { parseFreeformAction } from './engine/intentParser';
 import {
   appendLogEntry,
   commitResolvedTurn,
   injectWorldEvent,
+  resolvePhysicalD100Roll,
   rollForPlan,
   undoLastTurn,
   type RolledDicePreview,
@@ -76,7 +88,7 @@ function normalizeCampaign(raw: CampaignState): CampaignState {
       : w
   );
 
-  const locations = (raw.locations ?? []).map((loc) => ({
+  const locations = (raw.locations ?? []).map((loc, idx) => ({
     ...loc,
     noise: loc.noise ?? 'QUIET',
     distance: loc.distance ?? 'MID',
@@ -84,27 +96,68 @@ function normalizeCampaign(raw: CampaignState): CampaignState {
       loc.exitStatus ??
       Object.fromEntries((loc.connections ?? []).map((cid) => [cid, 'CLEAR' as const])),
     bloodTrail: loc.bloodTrail ?? false,
+    cover: (loc.cover ?? []).map((c, cIdx) => sanitizeNoOrPlaceholder(c, idx + cIdx)),
+    hazards: (loc.hazards ?? []).map((h, hIdx) => sanitizeNoOrPlaceholder(h, idx + hIdx)),
     droppedLoot: loc.droppedLoot ?? [],
-    npcs: (loc.npcs ?? []).map((npc) => ({
-      ...npc,
-      status: npc.status ?? (npc.alive ? 'ACTIVE' : 'DEAD'),
-      calmTell: npc.calmTell ?? 'watches the room quietly',
-      panicOrCombatTell: npc.panicOrCombatTell ?? 'moves sharply behind cover',
-      dropEvidence: npc.dropEvidence ?? {
-        title: 'Folded Patrol Note',
-        detail: 'Marks a patrol gap along the adjoining lane.',
-        itemType: 'note' as const,
-      },
-    })),
+    npcs: (loc.npcs ?? []).map((npc) => {
+      const seen = npc.encountered ?? (loc.visited || npc.status !== 'ACTIVE');
+      const isMonster = npc.entityType === 'MONSTER';
+      return ensureNpcStateMachine({
+        ...npc,
+        entityType: npc.entityType ?? 'NPC',
+        status: npc.status ?? (npc.alive ? 'ACTIVE' : 'DEAD'),
+        calmTell: npc.calmTell ?? 'watches the room quietly',
+        panicOrCombatTell: npc.panicOrCombatTell ?? 'moves sharply behind cover',
+        encountered: seen,
+        heardRumor: npc.heardRumor ?? false,
+        lastKnownRoomName: npc.lastKnownRoomName ?? (loc.visited ? loc.name : undefined),
+        discoveredFacts:
+          npc.discoveredFacts ??
+          (seen
+            ? [
+                isMonster
+                  ? `Observed trait: ${npc.traits?.[0] ?? npc.gear}`
+                  : `Spotted carrying: ${npc.gear}`,
+              ]
+            : []),
+        dropEvidence: npc.dropEvidence ?? {
+          title: 'Folded Patrol Note',
+          detail: 'Marks a patrol gap along the adjoining lane.',
+          itemType: 'note' as const,
+        },
+      });
+    }),
   }));
+
+  locations.forEach((loc, idx) => {
+    loc.objects = hydrateLocationObjects(loc, locations, (raw.seed ?? 0) + idx);
+  });
+
+  const { inventory: cleanedInventory } = sanitizeCampaignInventory(raw);
+  const taggedInventory = buildTaggedInventory(cleanedInventory, raw.taggedInventory);
+  const { skills: migratedSkills } = migrateLegacySkills(raw.character?.skills);
+  const migratedVit = migrateLegacyVitality(raw.vitality, raw.maxVitality);
+  const normalizedStartingVit = normalizeStartingVitality(raw.ruleset?.startingVitality);
 
   return {
     ...raw,
+    character: {
+      ...raw.character,
+      skills: migratedSkills,
+    },
+    ruleset: {
+      ...raw.ruleset,
+      diceSystem: 'd100',
+      startingVitality: normalizedStartingVit,
+    },
+    vitality: migratedVit.vitality,
+    maxVitality: migratedVit.maxVitality,
     locations,
     wounds,
     supplies: raw.supplies ?? 3,
     ammo: raw.ammo ?? 6,
-    inventory: raw.inventory ?? [],
+    inventory: cleanedInventory,
+    taggedInventory,
     combatState: raw.combatState ?? 'EXPLORATION',
     playerCover: raw.playerCover ?? 'SOLID_COVER',
     looseEnds: raw.looseEnds ?? [],
@@ -169,7 +222,16 @@ export default function App() {
       ]);
 
       if (!mounted) return;
-      const migratedCampaigns = loadedCampaigns.map(normalizeCampaign);
+      const migratedCampaigns = loadedCampaigns.map((rawCamp) => {
+        const cleaned = normalizeCampaign(rawCamp);
+        const invCheck = sanitizeCampaignInventory(rawCamp);
+        const skillCheck = migrateLegacySkills(rawCamp.character?.skills);
+        const vitCheck = migrateLegacyVitality(rawCamp.vitality, rawCamp.maxVitality);
+        if (invCheck.changed || skillCheck.migrated || vitCheck.migrated) {
+          void saveCampaign(cleaned);
+        }
+        return cleaned;
+      });
       const safeModelId =
         loadedSettings.localAiModel === 'Llama-3.2-1B-Instruct-q4f16_1-MLC' ||
         loadedSettings.localAiModel === 'Qwen3-1.7B-q4f16_1-MLC'
@@ -180,6 +242,9 @@ export default function App() {
         ...DEFAULT_SETTINGS,
         ...loadedSettings,
         instantRoll: false,
+        diceMode: loadedSettings.diceMode === 'physical' ? 'physical' : 'virtual-3d',
+        devilsBargainsEnabled: loadedSettings.devilsBargainsEnabled === true,
+        showBrainTrace: loadedSettings.showBrainTrace === true,
         palette: normalizePalette(loadedSettings.palette),
         localAiModel: safeModelId,
       });
@@ -288,6 +353,13 @@ export default function App() {
     await refreshPersistence();
   };
 
+  const handleDeleteCustomWorld = async (worldId: string) => {
+    const deleted = await deleteCustomWorld(worldId);
+    if (deleted) {
+      await refreshPersistence();
+    }
+  };
+
   const handleWizardLaunch = async (payload: WizardLaunchPayload) => {
     const forged = createNewCampaign({
       slotId: payload.slotId,
@@ -305,6 +377,14 @@ export default function App() {
     }
     if (payload.saveCustomRuleset) {
       await saveCustomRuleset(payload.ruleset);
+    }
+    if (payload.ruleset.isCustom) {
+      const nextSettings: AppSettings = {
+        ...settings,
+        devilsBargainsEnabled: Boolean(payload.ruleset.devilsBargains),
+      };
+      setSettings(nextSettings);
+      await saveSettings(nextSettings);
     }
 
     setActiveCampaign(forged);
@@ -325,11 +405,12 @@ export default function App() {
   ) => {
     if (!activeCampaign) return;
 
+    const bargainsAllowed = settings.devilsBargainsEnabled === true;
     const canApplyBargain = Boolean(
       acceptDevilsBargain === true &&
+        bargainsAllowed &&
         roll &&
-        (roll.tier === 'failure' || roll.tier === 'critical-failure') &&
-        activeCampaign.ruleset.devilsBargains
+        (roll.tier === 'failure' || roll.tier === 'critical-failure')
     );
 
     setIsNarrating(true);
@@ -339,6 +420,7 @@ export default function App() {
         plan,
         roll,
         acceptDevilsBargain: canApplyBargain,
+        allowDevilsBargains: bargainsAllowed,
       });
 
     const effectiveModel = settings.localAiEnabled ? settings.localAiModel : 'none';
@@ -359,7 +441,7 @@ export default function App() {
             ...roll,
             tier: 'mixed' as const,
             devilsBargainUsed: true,
-            summary: `${roll.summary.replace(/\s*·\s*MISS(?:\s*·\s*CRIT FAIL)?$/, '')} · MIXED (Devil's Bargain)`,
+            summary: `${roll.summary.replace(/\s*·\s*(?:CRIT FAIL|MISS(?:\s*·\s*CRIT FAIL)?)$/, '')} · MIXED (Devil's Bargain)`,
           }
         : roll;
 
@@ -398,6 +480,7 @@ export default function App() {
       narratorSource: source,
       roll: finalRoll,
       deltas,
+      brainTrace: factCard.brainTrace,
       timestamp: Date.now(),
     };
 
@@ -424,19 +507,18 @@ export default function App() {
 
   /**
    * Step 1 of 2-Step Intent Catcher:
-   * Parse freeform text + stance -> reject impossible/combat-blocked moves, resolve zero-risk free actions
-   * immediately, or open the Interactive Roll Check Tray BEFORE rolling!
+   * Parse freeform text (auto-detecting Approach from player wording) -> reject impossible/combat-blocked moves,
+   * resolve zero-risk free actions immediately, or open the Interactive Roll Check Tray BEFORE rolling!
    */
   const handleSubmitFreeform = async (
     input: string,
-    explicitTargetLocationId?: string,
-    stance: ActionStance = 'standard'
+    explicitTargetLocationId?: string
   ) => {
     if (!activeCampaign) return;
     setTacticalAlert(null);
     setDevilBargainAccepted(false);
 
-    const plan = parseFreeformAction(input, activeCampaign, explicitTargetLocationId, stance);
+    const plan = parseFreeformAction(input, activeCampaign, explicitTargetLocationId);
 
     if (plan.rejected) {
       sfx.playDangerPulse();
@@ -456,22 +538,40 @@ export default function App() {
     setRolledPreview(null);
   };
 
-  const handleOverrideSkill = (newSkill: SkillKey) => {
-    if (!pendingPlan || !activeCampaign) return;
-    setPendingPlan(overridePlanSkill(pendingPlan, newSkill, activeCampaign));
-  };
-
   const handleRollDice = () => {
     if (!pendingPlan || !activeCampaign) return;
     setDevilBargainAccepted(false);
-    const preview = rollForPlan(pendingPlan, activeCampaign);
+    const preview = rollForPlan(
+      pendingPlan,
+      activeCampaign,
+      Math.random,
+      settings.devilsBargainsEnabled === true
+    );
     setRolledPreview(preview);
+  };
+
+  const handleSubmitPhysicalRoll = (rawValue: number) => {
+    if (!pendingPlan || !activeCampaign) return;
+    const res = resolvePhysicalD100Roll(
+      pendingPlan,
+      activeCampaign,
+      rawValue,
+      settings.devilsBargainsEnabled === true
+    );
+    if (!res.ok) return;
+    setDevilBargainAccepted(false);
+    setRolledPreview(res.preview);
+  };
+
+  const handleChangeDiceMode = (mode: DiceMode) => {
+    void handleUpdateSettings({ ...settings, diceMode: mode });
   };
 
   const handleResolveTrayChoice = async (acceptDevilsBargain: boolean) => {
     if (!pendingPlan || !rolledPreview) return;
     const explicitlyAccepted = Boolean(
       acceptDevilsBargain === true &&
+        settings.devilsBargainsEnabled === true &&
         (rolledPreview.roll.tier === 'failure' ||
           rolledPreview.roll.tier === 'critical-failure') &&
         rolledPreview.offersDevilsBargain
@@ -493,7 +593,11 @@ export default function App() {
   const handleDropItem = async (itemIndex: number) => {
     if (!activeCampaign) return;
     const nextInv = activeCampaign.inventory.filter((_, idx) => idx !== itemIndex);
-    const updated: CampaignState = { ...activeCampaign, inventory: nextInv };
+    const updated: CampaignState = {
+      ...activeCampaign,
+      inventory: nextInv,
+      taggedInventory: buildTaggedInventory(nextInv, activeCampaign.taggedInventory),
+    };
     setActiveCampaign(updated);
     await saveCampaign(updated);
     await refreshPersistence();
@@ -550,6 +654,8 @@ export default function App() {
           roster={roster}
           customWorlds={customWorlds}
           customRulesets={customRulesets}
+          onImportAsset={handleImportVaultAsset}
+          onDeleteCustomWorld={handleDeleteCustomWorld}
           onCancel={() => setScreen('title')}
           onLaunch={handleWizardLaunch}
         />
@@ -580,6 +686,7 @@ export default function App() {
           onTogglePlayMode={handleTogglePlayMode}
           onInjectWorldEvent={handleInjectWorldEvent}
           onImportAsset={handleImportVaultAsset}
+          onDeleteCustomWorld={handleDeleteCustomWorld}
           onReturnToTitle={() => {
             refreshPersistence();
             setScreen('title');
@@ -592,9 +699,12 @@ export default function App() {
           campaign={activeCampaign}
           plan={pendingPlan}
           rolledPreview={rolledPreview}
+          diceMode={settings.diceMode ?? 'virtual-3d'}
+          devilsBargainsEnabled={settings.devilsBargainsEnabled === true}
           isNarrating={isNarrating}
-          onOverrideSkill={handleOverrideSkill}
+          onChangeDiceMode={handleChangeDiceMode}
           onRoll={handleRollDice}
+          onSubmitPhysicalRoll={handleSubmitPhysicalRoll}
           onResolveChoice={handleResolveTrayChoice}
           onCancel={() => {
             setPendingPlan(null);
@@ -612,6 +722,7 @@ export default function App() {
         customRulesets={customRulesets}
         onUpdate={handleUpdateSettings}
         onImportAsset={handleImportVaultAsset}
+        onDeleteCustomWorld={handleDeleteCustomWorld}
         onClose={() => setSettingsOpen(false)}
       />
 

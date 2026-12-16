@@ -16,7 +16,6 @@ export interface WoundDefinition {
   description: string;
   affectedSkills: SkillKey[];
   d100Penalty: number;
-  smallDiePenalty: number;
 }
 
 export const WOUND_CATALOG: Record<WoundCode, WoundDefinition> = {
@@ -27,16 +26,14 @@ export const WOUND_CATALOG: Record<WoundCode, WoundDefinition> = {
     description: 'Shallow cut stings under strain but does not slow your stride.',
     affectedSkills: [],
     d100Penalty: 0,
-    smallDiePenalty: 0,
   },
   BLEEDING: {
     code: 'BLEEDING',
     label: 'Bleeding',
     severity: 'severe',
-    description: 'Drains 1 Vitality per turn and leaves a trackable blood trail until bandaged.',
+    description: 'Drains 8 Vitality per turn and leaves a trackable blood trail until bandaged.',
     affectedSkills: ['grit'],
     d100Penalty: -10,
-    smallDiePenalty: -1,
   },
   CRACKED_RIBS: {
     code: 'CRACKED_RIBS',
@@ -45,7 +42,6 @@ export const WOUND_CATALOG: Record<WoundCode, WoundDefinition> = {
     description: 'Sharp stab on heavy exertion, grappling, or sprinting.',
     affectedSkills: ['brawn', 'agility', 'grit'],
     d100Penalty: -15,
-    smallDiePenalty: -1,
   },
   SHATTERED_ARM: {
     code: 'SHATTERED_ARM',
@@ -54,7 +50,6 @@ export const WOUND_CATALOG: Record<WoundCode, WoundDefinition> = {
     description: 'Weakens physical force, weapon handling, and fine tool work.',
     affectedSkills: ['brawn', 'craft'],
     d100Penalty: -20,
-    smallDiePenalty: -2,
   },
   CONCUSSED: {
     code: 'CONCUSSED',
@@ -63,7 +58,6 @@ export const WOUND_CATALOG: Record<WoundCode, WoundDefinition> = {
     description: 'Blurred focus hampers observation, reading threats, and holding composure.',
     affectedSkills: ['wits', 'nerve'],
     d100Penalty: -15,
-    smallDiePenalty: -1,
   },
   PINNED: {
     code: 'PINNED',
@@ -72,7 +66,6 @@ export const WOUND_CATALOG: Record<WoundCode, WoundDefinition> = {
     description: 'Trapped under suppression or weight—movement and evasion are locked down until broken.',
     affectedSkills: ['agility'],
     d100Penalty: -20,
-    smallDiePenalty: -2,
   },
 };
 
@@ -101,7 +94,7 @@ export function getRelevantWoundModifiers(
   wounds: WoundEntry[],
   skill: SkillKey,
   intent: ParsedIntentKind,
-  diceSystem: DiceSystem
+  _diceSystem: DiceSystem = 'd100'
 ): ModifierChip[] {
   const chips: ModifierChip[] = [];
 
@@ -116,11 +109,10 @@ export function getRelevantWoundModifiers(
 
     if (!relevant) continue;
 
-    const val = diceSystem === 'd100' ? def.d100Penalty : def.smallDiePenalty;
-    if (val !== 0) {
+    if (def.d100Penalty !== 0) {
       chips.push({
         label: def.label,
-        value: val,
+        value: def.d100Penalty,
         kind: 'negative',
       });
     }
@@ -138,7 +130,7 @@ export function getRelevantFlawModifier(
   skill: SkillKey,
   intent: ParsedIntentKind,
   rawInput: string,
-  diceSystem: DiceSystem
+  _diceSystem: DiceSystem = 'd100'
 ): ModifierChip | null {
   const lower = rawInput.toLowerCase();
   const id = flaw.id.toLowerCase();
@@ -171,11 +163,59 @@ export function getRelevantFlawModifier(
 
   if (!triggered) return null;
 
-  const val = diceSystem === 'd100' ? -15 : diceSystem === '2d6' ? -1 : -2;
+  const d100Val = id === 'tunnel-vision' || id === 'shaky-hands' ? -10 : -15;
   return {
     label: `Flaw: ${flaw.name}`,
-    value: val,
+    value: d100Val,
     kind: 'negative',
+  };
+}
+
+/**
+ * Character Perks stay strictly on the Character Sheet (NEVER inside inventory)
+ * and trigger cleanly as passive/situational bonuses when physically relevant.
+ */
+export function getRelevantPerkModifier(
+  perk: string,
+  skill: SkillKey,
+  intent: ParsedIntentKind,
+  rawInput: string,
+  lightingLevel: 'bright' | 'dim' | 'dark' | 'strobe',
+  _diceSystem: DiceSystem = 'd100'
+): ModifierChip | null {
+  const cleanTitle = perk.split('—')[0].trim();
+  if (!cleanTitle) return null;
+  const lowerPerk = cleanTitle.toLowerCase();
+  const lowerInput = rawInput.toLowerCase();
+
+  let triggered = false;
+  if (lowerPerk.includes('silent footwork')) {
+    triggered =
+      (intent === 'stealth' || (skill === 'agility' && /(sneak|slip|creep|shadow|quiet)/.test(lowerInput))) &&
+      (lightingLevel === 'dark' || lightingLevel === 'dim');
+  } else if (lowerPerk.includes('breaker')) {
+    triggered =
+      skill === 'brawn' &&
+      (/(force|door|barricade|grapple|shove|break|kick|wrench|pry|tackle)/.test(lowerInput) ||
+        intent === 'combat');
+  } else if (lowerPerk.includes('silver ledger')) {
+    triggered = skill === 'nerve' || intent === 'parley';
+  } else if (lowerPerk.includes('triage kit')) {
+    triggered = intent === 'recover' || /(bandage|heal|stitch|treat|stabilize|tourniquet)/.test(lowerInput);
+  } else if (lowerPerk.includes('cold read')) {
+    triggered = skill === 'wits' || intent === 'search' || intent === 'parley';
+  } else if (lowerPerk.includes('wire & wedge')) {
+    triggered = intent === 'craft' || skill === 'craft';
+  } else if (lowerPerk.includes('iron grip')) {
+    triggered = skill === 'brawn' || intent === 'combat';
+  }
+
+  if (!triggered) return null;
+
+  return {
+    label: `Perk: ${cleanTitle}`,
+    value: 10,
+    kind: 'positive',
   };
 }
 

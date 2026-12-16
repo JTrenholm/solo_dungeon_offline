@@ -58,10 +58,31 @@ test('Quick Import auto-detects raw unwrapped JSON and rejects malformed or mism
   assert.equal(badRule.ok, false);
 });
 
-test('Action stance (Careful/Desperate), playerCover transitions, and Inject World Event work cleanly', () => {
+test('Auto-detected Approach (Careful/Desperate), playerCover transitions, legacy import migration, and Inject World Event work cleanly', () => {
   const tplChar = parseAndValidateImport(getBlankTemplate('character'));
   assert.equal(tplChar.ok, true);
   if (!tplChar.ok || tplChar.kind !== 'character') return;
+  assert.ok(tplChar.data.skills.agility >= 20, 'Blank character template should use 0-100 skills');
+
+  // Legacy 1-5 character JSON auto-migrates on import
+  const legacyCharImport = parseAndValidateImport(
+    JSON.stringify({
+      name: 'Old Runner',
+      role: 'Scout',
+      skills: { brawn: 1, agility: 5, grit: 2, wits: 3, craft: 4, nerve: 2 },
+    })
+  );
+  assert.equal(legacyCharImport.ok, true);
+  if (legacyCharImport.ok && legacyCharImport.kind === 'character') {
+    assert.deepEqual(legacyCharImport.data.skills, {
+      brawn: 25,
+      agility: 85,
+      grit: 40,
+      wits: 55,
+      craft: 70,
+      nerve: 40,
+    });
+  }
 
   const campaign = createNewCampaign({
     slotId: 1,
@@ -71,11 +92,16 @@ test('Action stance (Careful/Desperate), playerCover transitions, and Inject Wor
     ruleset: BUILT_IN_RULESETS[0],
     seed: 5150,
   });
+  assert.equal(campaign.vitality, 100);
+  assert.equal(campaign.maxVitality, 100);
 
-  // Desperate stance adds +15% on d100 and leaves player EXPOSED on failure
-  const stdPlan = parseFreeformAction('search the lockers', campaign, undefined, 'standard');
-  const despPlan = parseFreeformAction('search the lockers', campaign, undefined, 'desperate');
-  assert.ok(despPlan.targetNumber > stdPlan.targetNumber);
+  // Auto-detected Desperate phrasing adds +5% on d100 and leaves player EXPOSED on failure
+  const stdPlan = parseFreeformAction('search the lockers', campaign);
+  const despPlan = parseFreeformAction('frantically search the lockers', campaign);
+  assert.equal(stdPlan.stance, 'standard');
+  assert.equal(despPlan.stance, 'desperate');
+  assert.equal(despPlan.skill, stdPlan.skill);
+  assert.equal(despPlan.targetNumber, stdPlan.targetNumber + 5);
 
   const failRoll = rollForPlan(despPlan, campaign, () => 0.95);
   const res = commitResolvedTurn({

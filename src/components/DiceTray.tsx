@@ -1,35 +1,35 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Dices, Flame, X } from 'lucide-react';
+import { Check, Dices, Flame, Hand, X } from 'lucide-react';
 import type {
   CampaignState,
+  DiceMode,
   ParsedActionPlan,
-  SkillKey,
 } from '../types/game';
-import type { RolledDicePreview } from '../engine/codeBrain';
+import { splitD100Digits, type RolledDicePreview } from '../engine/codeBrain';
 import { SKILL_META } from '../worlds/builtInWorlds';
 import { sfx } from '../audio/sfx';
+import { PercentileDice3D, getD100VerdictStyle } from './PercentileDice3D';
 
 interface DiceTrayProps {
   campaign: CampaignState;
   plan: ParsedActionPlan;
   rolledPreview: RolledDicePreview | null;
+  diceMode: DiceMode;
+  devilsBargainsEnabled: boolean;
   isNarrating: boolean;
-  onOverrideSkill: (skill: SkillKey) => void;
+  onChangeDiceMode: (mode: DiceMode) => void;
   onRoll: () => void;
+  onSubmitPhysicalRoll: (value: number) => void;
   onResolveChoice: (acceptDevilsBargain: boolean) => void;
   onCancel: () => void;
 }
 
-function formatModValue(
-  value: number,
-  diceSystem: CampaignState['ruleset']['diceSystem'],
-  isBase: boolean
-): string {
-  if (diceSystem === 'd100') {
-    if (isBase) return `${value}%`;
-    return value >= 0 ? `+${value}%` : `${value}%`;
-  }
-  return value >= 0 ? `+${value}` : `${value}`;
+const TENS_OPTIONS = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90] as const;
+const ONES_OPTIONS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
+
+function formatModValue(value: number, isBase: boolean): string {
+  if (isBase) return `${value}%`;
+  return value >= 0 ? `+${value}%` : `${value}%`;
 }
 
 function sentenceCase(text: string): string {
@@ -38,39 +38,30 @@ function sentenceCase(text: string): string {
   return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
-function verdictBadge(
-  tier: RolledDicePreview['roll']['tier']
-): { label: string; color: string } {
-  if (tier === 'critical-success') {
-    return { label: 'CLEAN HIT · CRIT', color: 'var(--pg-success)' };
-  }
-  if (tier === 'success') {
-    return { label: 'CLEAN HIT', color: 'var(--pg-success)' };
-  }
-  if (tier === 'mixed') {
-    return { label: 'MIXED', color: 'var(--pg-warning)' };
-  }
-  if (tier === 'critical-failure') {
-    return { label: 'MISS · CRIT FAIL', color: 'var(--pg-danger)' };
-  }
-  return { label: 'MISS', color: 'var(--pg-danger)' };
-}
-
 export const DiceTray: React.FC<DiceTrayProps> = ({
   campaign,
   plan,
   rolledPreview,
+  diceMode,
+  devilsBargainsEnabled,
   isNarrating,
-  onOverrideSkill,
+  onChangeDiceMode,
   onRoll,
+  onSubmitPhysicalRoll,
   onResolveChoice,
   onCancel,
 }) => {
   const [isRollingAnim, setIsRollingAnim] = useState(false);
-  const [tumbleFaces, setTumbleFaces] = useState<string[]>([]);
-  const [tumbleTick, setTumbleTick] = useState(0);
+  const [tumbleTens, setTumbleTens] = useState('00');
+  const [tumbleOnes, setTumbleOnes] = useState('0');
+  const [physicalInput, setPhysicalInput] = useState('');
+  const [selectedTens, setSelectedTens] = useState<number | null>(null);
+  const [selectedOnes, setSelectedOnes] = useState<number | null>(null);
+  const [physicalError, setPhysicalError] = useState<string | null>(null);
+
   const tumbleIntervalRef = useRef<number | null>(null);
   const tumbleTimeoutRef = useRef<number | null>(null);
+  const lastSettledIdRef = useRef<string | null>(null);
 
   const clearTimers = () => {
     if (tumbleIntervalRef.current !== null) {
@@ -83,28 +74,44 @@ export const DiceTray: React.FC<DiceTrayProps> = ({
     }
   };
 
-  // Hard-reset local animation state every time a new plan opens the Roll Check Tray
+  // Hard-reset local animation & physical input state every time a new plan opens the Roll Check Tray
   useEffect(() => {
     clearTimers();
     setIsRollingAnim(false);
-    setTumbleFaces([]);
-    setTumbleTick(0);
+    setTumbleTens('--');
+    setTumbleOnes('-');
+    setPhysicalInput('');
+    setSelectedTens(null);
+    setSelectedOnes(null);
+    setPhysicalError(null);
+    lastSettledIdRef.current = null;
     return clearTimers;
   }, [plan.rawInput, plan.intent]);
 
-  const sampleTumbleFaces = (): string[] => {
-    if (campaign.ruleset.diceSystem === 'd100') {
-      const t = String(Math.floor(Math.random() * 10) * 10).padStart(2, '0');
-      const o = String(Math.floor(Math.random() * 10));
-      return [t, o];
+  // Play crisp settle SFX once when a roll finishes landing (both Virtual 3D and Physical)
+  useEffect(() => {
+    if (!rolledPreview) {
+      lastSettledIdRef.current = null;
+      return;
     }
-    if (campaign.ruleset.diceSystem === '2d6') {
-      return [
-        String(Math.floor(Math.random() * 6) + 1),
-        String(Math.floor(Math.random() * 6) + 1),
-      ];
+    const key = `${rolledPreview.roll.total}-${rolledPreview.roll.tier}-${rolledPreview.roll.isPhysical ? 'p' : 'v'}`;
+    if (lastSettledIdRef.current === key) return;
+    lastSettledIdRef.current = key;
+    const tier = rolledPreview.roll.tier;
+    if (tier === 'critical-success' || tier === 'success') {
+      sfx.playDiceSettle('hit');
+    } else if (tier === 'mixed') {
+      sfx.playDiceSettle('mixed');
+    } else {
+      sfx.playDiceSettle('miss');
     }
-    return [String(Math.floor(Math.random() * 20) + 1)];
+  }, [rolledPreview]);
+
+  const sampleTumble = () => {
+    const tens = String(Math.floor(Math.random() * 10) * 10).padStart(2, '0');
+    const ones = String(Math.floor(Math.random() * 10));
+    setTumbleTens(tens);
+    setTumbleOnes(ones);
   };
 
   const triggerManualRoll = () => {
@@ -112,127 +119,174 @@ export const DiceTray: React.FC<DiceTrayProps> = ({
     clearTimers();
     sfx.playDiceTumble();
     setIsRollingAnim(true);
-    setTumbleFaces(sampleTumbleFaces());
+    sampleTumble();
 
-    // Animate dice tumbling visibly for ~0.9s before landing on final numbers
+    // Animate 3D dice tumbling across X/Y/Z axes for ~1.0s before settling cleanly
     tumbleIntervalRef.current = window.setInterval(() => {
-      setTumbleFaces(sampleTumbleFaces());
-      setTumbleTick((n) => n + 1);
+      sampleTumble();
     }, 75);
 
     tumbleTimeoutRef.current = window.setTimeout(() => {
       clearTimers();
       setIsRollingAnim(false);
       onRoll();
-    }, 900);
+    }, 1000);
+  };
+
+  const combinePadDigits = (tens: number, ones: number): number => {
+    const raw = tens + ones;
+    return raw === 0 ? 100 : raw;
+  };
+
+  const handleTapTens = (tensVal: number) => {
+    sfx.playClick(1.05);
+    setPhysicalError(null);
+    setSelectedTens(tensVal);
+    const onesVal = selectedOnes ?? 0;
+    const nextTotal = combinePadDigits(tensVal, onesVal);
+    setPhysicalInput(String(nextTotal));
+  };
+
+  const handleTapOnes = (onesVal: number) => {
+    sfx.playClick(1.1);
+    setPhysicalError(null);
+    setSelectedOnes(onesVal);
+    const tensVal = selectedTens ?? 0;
+    const nextTotal = combinePadDigits(tensVal, onesVal);
+    setPhysicalInput(String(nextTotal));
+  };
+
+  const handlePhysicalInputChange = (raw: string) => {
+    const cleaned = raw.replace(/[^0-9]/g, '').slice(0, 3);
+    setPhysicalInput(cleaned);
+    setPhysicalError(null);
+    if (!cleaned) {
+      setSelectedTens(null);
+      setSelectedOnes(null);
+      return;
+    }
+    const parsed = Number(cleaned);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 100) {
+      const [tens, ones] = splitD100Digits(parsed);
+      setSelectedTens(tens);
+      setSelectedOnes(ones);
+    } else {
+      setSelectedTens(null);
+      setSelectedOnes(null);
+    }
+  };
+
+  const handleConfirmPhysicalRoll = () => {
+    if (rolledPreview || isNarrating) return;
+    const trimmed = physicalInput.trim();
+    if (!trimmed) {
+      sfx.playDangerPulse();
+      setPhysicalError('Enter a whole number from 1 to 100 (or tap Tens + Ones below).');
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
+      sfx.playDangerPulse();
+      setPhysicalError('Physical d100 roll must be an integer between 1 and 100.');
+      return;
+    }
+    setPhysicalError(null);
+    onSubmitPhysicalRoll(parsed);
   };
 
   const isActualFail =
     rolledPreview?.roll.tier === 'failure' ||
     rolledPreview?.roll.tier === 'critical-failure';
   const showBargainOffer = Boolean(
-    rolledPreview && isActualFail && rolledPreview.offersDevilsBargain
+    devilsBargainsEnabled &&
+      rolledPreview &&
+      isActualFail &&
+      rolledPreview.offersDevilsBargain
   );
 
+  const lockedSkillMeta = SKILL_META.find((sm) => sm.key === plan.skill);
+  const lockedSkillLabel = (lockedSkillMeta?.label ?? plan.skill).toUpperCase();
+  const lockedSkillValue = campaign.character.skills[plan.skill];
+  const detectedApproach = plan.stance ?? 'standard';
+  const approachLabel =
+    detectedApproach === 'careful'
+      ? 'APPROACH: CAREFUL (+10%)'
+      : detectedApproach === 'desperate'
+        ? 'APPROACH: DESPERATE (+5%)'
+        : 'APPROACH: STANDARD';
+  const approachColor =
+    detectedApproach === 'careful'
+      ? 'var(--pg-success)'
+      : detectedApproach === 'desperate'
+        ? 'var(--pg-danger)'
+        : 'var(--pg-text-muted)';
+
   // Keyboard shortcuts:
-  // - Space rolls manually before the roll lands
+  // - Space rolls manually in Virtual 3D mode (never hijacks typing in Physical input)
   // - Enter clicks CONTINUE after the roll lands (NEVER auto-accepts Devil's Bargain)
   // - Escape cancels before rolling
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isNarrating) return;
+      const targetEl = e.target;
+      const isTextField =
+        targetEl instanceof HTMLInputElement ||
+        targetEl instanceof HTMLTextAreaElement;
+
       if (e.key === 'Escape' && !rolledPreview && !isRollingAnim) {
         e.preventDefault();
         onCancel();
         return;
       }
-      if (e.key === ' ' && !rolledPreview && !isRollingAnim) {
-        if (e.target instanceof HTMLButtonElement) return;
+      if (
+        e.key === ' ' &&
+        diceMode === 'virtual-3d' &&
+        !rolledPreview &&
+        !isRollingAnim
+      ) {
+        if (targetEl instanceof HTMLButtonElement || isTextField) return;
         e.preventDefault();
         triggerManualRoll();
         return;
       }
       if (e.key === 'Enter' && rolledPreview && !isRollingAnim) {
-        if (e.target instanceof HTMLButtonElement) return;
+        if (targetEl instanceof HTMLButtonElement) return;
         e.preventDefault();
         onResolveChoice(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [rolledPreview, isRollingAnim, isNarrating]);
+  }, [rolledPreview, isRollingAnim, isNarrating, diceMode]);
 
-  const diceLabel =
-    campaign.ruleset.diceSystem === 'd100'
-      ? '2d10 (d100)'
-      : campaign.ruleset.diceSystem === '2d6'
-        ? '2d6'
-        : '1d20';
-
-  const dieFaces: Array<{ label: string; value: string }> = (() => {
+  // Resolve what digits should appear on the 3D dice faces right now
+  const { tensFace, onesFace } = (() => {
     if (rolledPreview) {
-      const r = rolledPreview.roll;
-      if (r.diceSystem === 'd100') {
-        const tens = String(r.rawRolls[0] ?? 0).padStart(2, '0');
-        const ones = String(r.rawRolls[1] ?? 0);
-        return [
-          { label: 'd10 Tens', value: tens },
-          { label: 'd10 Ones', value: ones },
-        ];
-      }
-      if (r.diceSystem === '2d6') {
-        return [
-          { label: 'Die 1', value: String(r.rawRolls[0] ?? 1) },
-          { label: 'Die 2', value: String(r.rawRolls[1] ?? 1) },
-        ];
-      }
-      return [{ label: 'd20', value: String(r.rawRolls[0] ?? 1) }];
+      const [tens, ones] = splitD100Digits(rolledPreview.roll.total);
+      return {
+        tensFace: String(tens).padStart(2, '0'),
+        onesFace: String(ones),
+      };
     }
-
-    if (isRollingAnim && tumbleFaces.length > 0) {
-      if (campaign.ruleset.diceSystem === 'd100') {
-        return [
-          { label: 'd10 Tens', value: tumbleFaces[0] ?? '00' },
-          { label: 'd10 Ones', value: tumbleFaces[1] ?? '0' },
-        ];
-      }
-      if (campaign.ruleset.diceSystem === '2d6') {
-        return [
-          { label: 'Die 1', value: tumbleFaces[0] ?? '3' },
-          { label: 'Die 2', value: tumbleFaces[1] ?? '4' },
-        ];
-      }
-      return [{ label: 'd20', value: tumbleFaces[0] ?? '10' }];
+    if (isRollingAnim) {
+      return { tensFace: tumbleTens, onesFace: tumbleOnes };
     }
-
-    if (campaign.ruleset.diceSystem === 'd100') {
-      return [
-        { label: 'd10 Tens', value: '--' },
-        { label: 'd10 Ones', value: '-' },
-      ];
-    }
-    if (campaign.ruleset.diceSystem === '2d6') {
-      return [
-        { label: 'Die 1', value: '-' },
-        { label: 'Die 2', value: '-' },
-      ];
-    }
-    return [{ label: 'd20', value: '--' }];
+    return { tensFace: '--', onesFace: '-' };
   })();
 
-  const verdict = rolledPreview ? verdictBadge(rolledPreview.roll.tier) : null;
+  const verdict = rolledPreview ? getD100VerdictStyle(rolledPreview.roll.tier) : null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
-      style={{ backgroundColor: 'rgba(0, 0, 0, 0.74)' }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-5"
+      style={{ backgroundColor: 'rgba(0, 0, 0, 0.76)' }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="dice-tray-title"
       data-testid="interactive-dice-tray"
     >
       <div
-        className="pg-animate-in w-full max-w-lg rounded-2xl border p-5 shadow-2xl space-y-4"
+        className="pg-animate-in w-full max-w-lg max-h-[92vh] overflow-y-auto rounded-2xl border p-4 sm:p-5 shadow-2xl space-y-3.5"
         style={{
           backgroundColor: 'var(--pg-surface)',
           borderColor: showBargainOffer ? 'var(--pg-danger)' : 'var(--pg-border)',
@@ -241,14 +295,20 @@ export const DiceTray: React.FC<DiceTrayProps> = ({
       >
         {/* Header: What is at stake */}
         <div
-          className="flex items-start justify-between gap-3 pb-3 border-b"
+          className="flex items-start justify-between gap-3 pb-2.5 border-b"
           style={{ borderColor: 'var(--pg-border-subtle)' }}
         >
           <div className="min-w-0">
-            <div className="text-[11px] font-mono uppercase tracking-wider" style={{ color: 'var(--pg-accent)' }}>
-              Roll Check · {diceLabel} · {campaign.ruleset.name}
+            <div
+              className="text-[11px] font-mono uppercase tracking-wider"
+              style={{ color: 'var(--pg-accent)' }}
+            >
+              d100 Roll-Under · {campaign.ruleset.name}
             </div>
-            <h2 id="dice-tray-title" className="text-base sm:text-lg font-semibold mt-0.5 leading-snug">
+            <h2
+              id="dice-tray-title"
+              className="text-base sm:text-lg font-semibold mt-0.5 leading-snug"
+            >
               {sentenceCase(plan.normalizedAction)}
             </h2>
           </div>
@@ -272,67 +332,137 @@ export const DiceTray: React.FC<DiceTrayProps> = ({
           )}
         </div>
 
-        {/* 1-Tap Skill Switcher (before rolling) */}
+        {/* Quick-Switch Dice Mode Toggle (Virtual 3D vs Enter Physical Roll) */}
         {!rolledPreview && (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium">Skill Switcher</span>
-              <span className="font-mono text-[11px]" style={{ color: 'var(--pg-text-muted)' }}>
-                Auto-picked: {plan.defaultSkill.toUpperCase()}
-              </span>
-            </div>
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
-              {SKILL_META.map((sm) => {
-                const active = plan.skill === sm.key;
-                const val = campaign.character.skills[sm.key];
-                return (
-                  <button
-                    key={sm.key}
-                    type="button"
-                    disabled={isRollingAnim}
-                    onClick={() => {
-                      sfx.playClick(1.06);
-                      onOverrideSkill(sm.key);
-                    }}
-                    aria-pressed={active}
-                    className="min-h-[40px] px-2 py-1.5 rounded-lg border text-xs font-medium flex flex-col items-center justify-center transition-colors disabled:opacity-50"
-                    style={{
-                      backgroundColor: active ? 'var(--pg-accent)' : 'var(--pg-bg)',
-                      borderColor: active ? 'var(--pg-accent)' : 'var(--pg-border)',
-                      color: active ? 'var(--pg-accent-fg)' : 'var(--pg-text)',
-                    }}
-                  >
-                    <span>{sm.label}</span>
-                    <span className="font-mono text-[10px] opacity-85 tabular-nums">{val}</span>
-                  </button>
-                );
-              })}
-            </div>
+          <div
+            className="grid grid-cols-2 rounded-xl border p-0.5 gap-0.5"
+            style={{
+              backgroundColor: 'var(--pg-bg)',
+              borderColor: 'var(--pg-border)',
+            }}
+            data-testid="tray-dice-mode-toggle"
+          >
+            <button
+              type="button"
+              disabled={isRollingAnim}
+              onClick={() => {
+                sfx.playClick(1.04);
+                setPhysicalError(null);
+                onChangeDiceMode('virtual-3d');
+              }}
+              aria-pressed={diceMode === 'virtual-3d'}
+              data-testid="tray-mode-virtual"
+              className="min-h-[36px] rounded-lg px-2.5 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+              style={{
+                backgroundColor:
+                  diceMode === 'virtual-3d' ? 'var(--pg-accent)' : 'transparent',
+                color:
+                  diceMode === 'virtual-3d'
+                    ? 'var(--pg-accent-fg)'
+                    : 'var(--pg-text-muted)',
+              }}
+            >
+              <Dices className="w-3.5 h-3.5" />
+              Virtual 3D
+            </button>
+            <button
+              type="button"
+              disabled={isRollingAnim}
+              onClick={() => {
+                sfx.playClick(1.04);
+                setPhysicalError(null);
+                onChangeDiceMode('physical');
+              }}
+              aria-pressed={diceMode === 'physical'}
+              data-testid="tray-mode-physical"
+              className="min-h-[36px] rounded-lg px-2.5 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+              style={{
+                backgroundColor:
+                  diceMode === 'physical' ? 'var(--pg-accent)' : 'transparent',
+                color:
+                  diceMode === 'physical'
+                    ? 'var(--pg-accent-fg)'
+                    : 'var(--pg-text-muted)',
+              }}
+            >
+              <Hand className="w-3.5 h-3.5" />
+              Enter Physical Roll
+            </button>
           </div>
         )}
 
-        {/* Exact Target / Odds & Visible Green/Red Modifier Chips */}
+        {/* Read-only Brain-Picked Skill & Auto-Detected Approach */}
         <div
-          className="rounded-xl border p-3.5 space-y-2.5"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2"
+          style={{
+            backgroundColor: 'var(--pg-bg)',
+            borderColor: 'var(--pg-border-subtle)',
+          }}
+          data-testid="locked-skill-badge"
+        >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span
+              className="text-xs font-mono font-bold tracking-wider uppercase tabular-nums"
+              style={{ color: 'var(--pg-accent)' }}
+            >
+              CHECK: {lockedSkillLabel} ({lockedSkillValue}%)
+            </span>
+            <span
+              data-testid="detected-approach-badge"
+              className="text-[11px] font-mono font-semibold uppercase tracking-wide tabular-nums px-2 py-0.5 rounded border"
+              style={{
+                color: approachColor,
+                borderColor:
+                  detectedApproach === 'standard'
+                    ? 'var(--pg-border-subtle)'
+                    : approachColor,
+                backgroundColor: 'var(--pg-surface)',
+              }}
+            >
+              {approachLabel}
+            </span>
+          </div>
+          <span
+            className="text-[11px] font-mono"
+            style={{ color: 'var(--pg-text-muted)' }}
+          >
+            {plan.usesAmmo
+              ? 'Uses 1 Ammo'
+              : plan.usesSupplies
+                ? 'Uses 1 Supply'
+                : plan.isLoud
+                  ? 'Loud move'
+                  : 'Quiet move'}
+          </span>
+        </div>
+
+        {/* Exact Target % Odds, Transparent Math Breakdown & Green/Red Modifier Chips */}
+        <div
+          className="rounded-xl border p-3 space-y-2"
           style={{
             backgroundColor: 'var(--pg-bg)',
             borderColor: 'var(--pg-border-subtle)',
           }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-mono font-semibold tabular-nums" style={{ color: verdict ? verdict.color : 'var(--pg-accent)' }}>
+            <span
+              className="text-xs font-mono font-bold tabular-nums"
+              style={{ color: verdict ? verdict.color : 'var(--pg-accent)' }}
+              data-testid="d100-odds-label"
+            >
               {rolledPreview ? rolledPreview.roll.summary : plan.oddsLabel}
             </span>
-            <span className="text-[11px]" style={{ color: 'var(--pg-text-muted)' }}>
-              {plan.usesAmmo
-                ? 'Uses 1 Ammo'
-                : plan.usesSupplies
-                  ? 'Uses 1 Supply'
-                  : plan.isLoud
-                    ? 'Loud move'
-                    : 'Quiet move'}
-            </span>
           </div>
+
+          {plan.mathBreakdown && (
+            <div
+              className="text-[11px] font-mono leading-relaxed tabular-nums"
+              style={{ color: 'var(--pg-text-muted)' }}
+              data-testid="d100-math-breakdown"
+            >
+              {plan.mathBreakdown}
+            </div>
+          )}
 
           <div className="flex flex-wrap gap-1.5">
             {plan.modifiers.map((mod, idx) => {
@@ -345,7 +475,7 @@ export const DiceTray: React.FC<DiceTrayProps> = ({
               return (
                 <span
                   key={`${mod.label}-${idx}`}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-mono tabular-nums"
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-mono tabular-nums"
                   style={{
                     backgroundColor: 'var(--pg-surface)',
                     borderColor:
@@ -358,83 +488,225 @@ export const DiceTray: React.FC<DiceTrayProps> = ({
                   }}
                 >
                   <span>{mod.label}</span>
-                  <strong>{formatModValue(mod.value, campaign.ruleset.diceSystem, idx === 0)}</strong>
+                  <strong>{formatModValue(mod.value, idx === 0)}</strong>
                 </span>
               );
             })}
           </div>
         </div>
 
-        {/* Visual Polyhedral Dice Stage (Tumbles ~0.9s -> Lands Visibly -> Verdict Stamp) */}
-        <div className="flex flex-col items-center gap-2.5 py-1">
-          <div className="flex items-center justify-center gap-4">
-            {dieFaces.map((die, i) => {
-              const rot = isRollingAnim
-                ? (tumbleTick + i) % 2 === 0
-                  ? -11
-                  : 11
-                : 0;
-              return (
-                <div key={die.label} className="flex flex-col items-center gap-1">
-                  <div
-                    className="w-16 h-16 rounded-xl border-2 flex items-center justify-center font-mono text-2xl font-bold tabular-nums transition-transform duration-75"
-                    style={{
-                      backgroundColor: 'var(--pg-bg)',
-                      borderColor: verdict ? verdict.color : 'var(--pg-accent)',
-                      color: verdict ? verdict.color : 'var(--pg-text)',
-                      transform: isRollingAnim
-                        ? `scale(0.93) rotate(${rot}deg)`
-                        : 'scale(1) rotate(0deg)',
-                    }}
-                  >
-                    {die.value}
-                  </div>
-                  <span className="text-[11px] font-mono" style={{ color: 'var(--pg-text-muted)' }}>
-                    {die.label}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-
-          {verdict && rolledPreview && (
-            <div className="text-center space-y-0.5" data-testid="roll-verdict">
-              <div
-                className="inline-block px-3 py-0.5 rounded-md border text-xs font-mono font-bold tracking-wider uppercase"
-                style={{
-                  borderColor: verdict.color,
-                  color: verdict.color,
-                  backgroundColor: 'var(--pg-bg)',
-                }}
+        {/* Center Stage: Either 3D Virtual Percentile Dice OR Fast Physical Dice Entry */}
+        {rolledPreview || diceMode === 'virtual-3d' ? (
+          <PercentileDice3D
+            tensFace={tensFace}
+            onesFace={onesFace}
+            isRolling={isRollingAnim}
+            settledTotal={rolledPreview?.roll.total}
+            target={plan.targetNumber}
+            tier={rolledPreview?.roll.tier}
+            isPhysical={rolledPreview?.roll.isPhysical}
+          />
+        ) : (
+          <div
+            className="rounded-xl border p-3.5 space-y-3"
+            style={{
+              backgroundColor: 'var(--pg-bg)',
+              borderColor: 'var(--pg-border)',
+            }}
+            data-testid="physical-dice-entry-panel"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="pg-physical-roll-input"
+                className="text-xs font-semibold"
               >
-                {verdict.label}
+                Roll your physical d100 (1–100)
+              </label>
+              <span
+                className="text-[11px] font-mono tabular-nums"
+                style={{ color: 'var(--pg-accent)' }}
+              >
+                Target ≤ {plan.targetNumber}%
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                id="pg-physical-roll-input"
+                data-testid="physical-roll-input"
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                autoComplete="off"
+                placeholder="1–100"
+                value={physicalInput}
+                onChange={(e) => handlePhysicalInputChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleConfirmPhysicalRoll();
+                  }
+                }}
+                className="flex-1 min-h-[46px] rounded-xl border px-3.5 text-center font-mono text-xl font-bold tabular-nums focus:outline-none"
+                style={{
+                  backgroundColor: 'var(--pg-surface)',
+                  borderColor: physicalError ? 'var(--pg-danger)' : 'var(--pg-accent)',
+                  color: 'var(--pg-text)',
+                }}
+              />
+              {physicalInput && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPhysicalInput('');
+                    setSelectedTens(null);
+                    setSelectedOnes(null);
+                    setPhysicalError(null);
+                  }}
+                  className="min-h-[46px] px-3 rounded-xl border text-xs font-medium"
+                  style={{
+                    backgroundColor: 'var(--pg-surface)',
+                    borderColor: 'var(--pg-border)',
+                    color: 'var(--pg-text-muted)',
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
+            {/* Optional Quick Tens (00–90) + Ones (0–9) Tap Pads */}
+            <div className="space-y-2">
+              <div className="space-y-1">
+                <div
+                  className="text-[10px] font-mono uppercase tracking-wider"
+                  style={{ color: 'var(--pg-text-muted)' }}
+                >
+                  Quick Tap · Tens (00–90)
+                </div>
+                <div className="grid grid-cols-5 gap-1">
+                  {TENS_OPTIONS.map((t) => {
+                    const active = selectedTens === t;
+                    const label = String(t).padStart(2, '0');
+                    return (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => handleTapTens(t)}
+                        data-testid={`pad-tens-${label}`}
+                        className="min-h-[34px] rounded-lg border text-xs font-mono font-semibold tabular-nums transition-colors"
+                        style={{
+                          backgroundColor: active
+                            ? 'var(--pg-accent)'
+                            : 'var(--pg-surface)',
+                          borderColor: active
+                            ? 'var(--pg-accent)'
+                            : 'var(--pg-border)',
+                          color: active
+                            ? 'var(--pg-accent-fg)'
+                            : 'var(--pg-text)',
+                        }}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <div className="text-xs font-mono tabular-nums" style={{ color: 'var(--pg-text-muted)' }}>
-                {rolledPreview.roll.summary}
+
+              <div className="space-y-1">
+                <div
+                  className="text-[10px] font-mono uppercase tracking-wider"
+                  style={{ color: 'var(--pg-text-muted)' }}
+                >
+                  Quick Tap · Ones (0–9 · 00 + 0 = 100)
+                </div>
+                <div className="grid grid-cols-5 gap-1">
+                  {ONES_OPTIONS.map((o) => {
+                    const active = selectedOnes === o;
+                    return (
+                      <button
+                        key={o}
+                        type="button"
+                        onClick={() => handleTapOnes(o)}
+                        data-testid={`pad-ones-${o}`}
+                        className="min-h-[34px] rounded-lg border text-xs font-mono font-semibold tabular-nums transition-colors"
+                        style={{
+                          backgroundColor: active
+                            ? 'var(--pg-accent)'
+                            : 'var(--pg-surface)',
+                          borderColor: active
+                            ? 'var(--pg-accent)'
+                            : 'var(--pg-border)',
+                          color: active
+                            ? 'var(--pg-accent-fg)'
+                            : 'var(--pg-text)',
+                        }}
+                      >
+                        {o}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
-          )}
-        </div>
 
-        {/* Action Footer: Manual ROLL DICE -> Explicit CONTINUE (and optional Take the Bargain ONLY after MISS) */}
+            {physicalError && (
+              <div
+                role="alert"
+                className="text-xs font-medium px-2.5 py-1.5 rounded-lg border"
+                style={{
+                  borderColor: 'var(--pg-danger)',
+                  color: 'var(--pg-danger)',
+                  backgroundColor: 'rgba(217, 83, 79, 0.08)',
+                }}
+                data-testid="physical-roll-error"
+              >
+                {physicalError}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Action Footer: Manual ROLL DICE / CONFIRM ROLL -> Explicit CONTINUE (and optional Devil's Bargain ONLY on MISS) */}
         {!rolledPreview ? (
-          <div className="space-y-2.5">
-            <p className="text-xs leading-relaxed" style={{ color: 'var(--pg-text-muted)' }}>
+          <div className="space-y-2">
+            <p
+              className="text-xs leading-relaxed"
+              style={{ color: 'var(--pg-text-muted)' }}
+            >
               {plan.riskSummary}
             </p>
-            <button
-              type="button"
-              onClick={triggerManualRoll}
-              disabled={isRollingAnim}
-              className="min-h-[48px] w-full rounded-xl text-sm font-bold tracking-wide uppercase flex items-center justify-center gap-2 transition-transform active:scale-[0.98] disabled:opacity-75"
-              style={{
-                backgroundColor: 'var(--pg-accent)',
-                color: 'var(--pg-accent-fg)',
-              }}
-            >
-              <Dices className="w-4 h-4" />
-              {isRollingAnim ? 'Rolling…' : 'ROLL DICE (Space)'}
-            </button>
+            {diceMode === 'virtual-3d' ? (
+              <button
+                type="button"
+                onClick={triggerManualRoll}
+                disabled={isRollingAnim}
+                data-testid="roll-dice-btn"
+                className="min-h-[48px] w-full rounded-xl text-sm font-bold tracking-wide uppercase flex items-center justify-center gap-2 transition-transform active:scale-[0.98] disabled:opacity-75"
+                style={{
+                  backgroundColor: 'var(--pg-accent)',
+                  color: 'var(--pg-accent-fg)',
+                }}
+              >
+                <Dices className="w-4 h-4" />
+                {isRollingAnim ? 'Rolling 3D d100…' : 'ROLL DICE (Space)'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleConfirmPhysicalRoll}
+                data-testid="confirm-physical-roll-btn"
+                className="min-h-[48px] w-full rounded-xl text-sm font-bold tracking-wide uppercase flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
+                style={{
+                  backgroundColor: 'var(--pg-accent)',
+                  color: 'var(--pg-accent-fg)',
+                }}
+              >
+                <Check className="w-4 h-4" />
+                CONFIRM ROLL
+              </button>
+            )}
           </div>
         ) : showBargainOffer ? (
           <div className="space-y-3">
@@ -444,12 +716,19 @@ export const DiceTray: React.FC<DiceTrayProps> = ({
                 backgroundColor: 'rgba(217, 83, 79, 0.08)',
                 borderColor: 'var(--pg-danger)',
               }}
+              data-testid="devils-bargain-card"
             >
-              <div className="text-xs font-semibold flex items-center gap-1.5" style={{ color: 'var(--pg-warning)' }}>
+              <div
+                className="text-xs font-semibold flex items-center gap-1.5"
+                style={{ color: 'var(--pg-warning)' }}
+              >
                 <Flame className="w-3.5 h-3.5" />
                 <span>Optional Devil&apos;s Bargain</span>
               </div>
-              <p className="text-xs leading-relaxed" style={{ color: 'var(--pg-text)' }}>
+              <p
+                className="text-xs leading-relaxed"
+                style={{ color: 'var(--pg-text)' }}
+              >
                 {rolledPreview.bargainOfferText}
               </p>
             </div>
@@ -461,6 +740,7 @@ export const DiceTray: React.FC<DiceTrayProps> = ({
                   sfx.playDangerPulse();
                   onResolveChoice(false);
                 }}
+                data-testid="continue-roll-btn"
                 className="min-h-[46px] px-4 rounded-xl border text-xs font-bold uppercase tracking-wide"
                 style={{
                   backgroundColor: 'var(--pg-bg)',
@@ -477,6 +757,7 @@ export const DiceTray: React.FC<DiceTrayProps> = ({
                   sfx.playClick(1.1);
                   onResolveChoice(true);
                 }}
+                data-testid="take-bargain-btn"
                 className="min-h-[46px] px-4 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5"
                 style={{
                   backgroundColor: 'var(--pg-accent)',
@@ -493,6 +774,7 @@ export const DiceTray: React.FC<DiceTrayProps> = ({
             type="button"
             disabled={isNarrating}
             onClick={() => onResolveChoice(false)}
+            data-testid="continue-roll-btn"
             className="min-h-[48px] w-full rounded-xl text-sm font-bold tracking-wide uppercase"
             style={{
               backgroundColor: 'var(--pg-accent)',

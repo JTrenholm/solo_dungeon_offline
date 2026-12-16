@@ -21,7 +21,7 @@ function makeTestCharacter(): CharacterProfile {
       mechanicalEffect: 'Penalty on sprints, vaults, flips, and rapid agility stunts.',
       triggerSkill: 'agility',
     },
-    skills: { brawn: 2, agility: 4, grit: 3, wits: 3, craft: 3, nerve: 2 },
+    skills: { brawn: 40, agility: 75, grit: 55, wits: 55, craft: 55, nerve: 50 },
     avatar: {
       build: 'lean',
       headwear: 'hood',
@@ -214,8 +214,8 @@ test('BLEEDING drains vitality once per risky turn, leaves a blood trail, and at
     rng: () => 0.9,
   });
 
-  // Zero-drift: bleeding drained exactly 1 vitality once
-  assert.equal(res.nextCampaign.vitality, campaign.vitality - 1);
+  // Zero-drift: bleeding drained exactly 8 vitality once on the 100-Vitality scale
+  assert.equal(res.nextCampaign.vitality, campaign.vitality - 8);
   const locAfter = res.nextCampaign.locations.find((l) => l.id === loc.id)!;
   assert.equal(locAfter.bloodTrail, true);
   assert.ok(
@@ -349,36 +349,44 @@ test('Confirmed Undo restores exact prior state cleanly on non-fatal turns', () 
   assert.equal(restored.undoStack.length, 0);
 });
 
-test('roll summaries always stamp the actual outcome tier (MISS/MIXED/CLEAN HIT) and never print (10+ clean) on misses', () => {
-  const twoD6Ruleset = BUILT_IN_RULESETS.find((r) => r.diceSystem === '2d6')!;
-  const campaign2d6 = createNewCampaign({
+test('roll summaries always stamp the actual d100 outcome tier (CRIT HIT/CLEAN HIT/MIXED/MISS/CRIT FAIL) and never print (10+ clean)', () => {
+  const pulpRuleset = BUILT_IN_RULESETS.find((r) => r.id === 'pulp-heroic')!;
+  const campaignD100 = createNewCampaign({
     slotId: 1,
     playMode: 'visual',
     character: makeTestCharacter(),
     world: BUILT_IN_WORLDS[0],
-    ruleset: twoD6Ruleset,
+    ruleset: pulpRuleset,
     seed: 101,
   });
 
-  const plan = parseFreeformAction('pick the lock on the panel', campaign2d6);
+  const plan = parseFreeformAction('pick the lock on the panel', campaignD100);
 
-  // Low roll (1+1) -> MISS
-  const miss = rollForPlan(plan, campaign2d6, () => 0.01);
-  assert.ok(miss.roll.tier === 'failure' || miss.roll.tier === 'critical-failure');
-  assert.match(miss.roll.summary, /· MISS/);
+  // Crit fail (99) -> CRIT FAIL
+  const critFail = rollForPlan(plan, campaignD100, () => 0.99);
+  assert.equal(critFail.roll.tier, 'critical-failure');
+  assert.match(critFail.roll.summary, /· CRIT FAIL$/);
+  assert.doesNotMatch(critFail.roll.summary, /10\+ clean/i);
+
+  // Regular miss (88 > Target + 15 and < 95) -> MISS
+  const miss = rollForPlan(plan, campaignD100, () => 0.88);
+  assert.equal(miss.roll.tier, 'failure');
+  assert.match(miss.roll.summary, /· MISS$/);
   assert.doesNotMatch(miss.roll.summary, /10\+ clean/i);
 
-  // Mid roll (3+4) -> MIXED
-  const mixed = rollForPlan(plan, campaign2d6, () => 0.45);
-  assert.equal(mixed.roll.tier, 'mixed');
-  assert.match(mixed.roll.summary, /· MIXED$/);
-  assert.doesNotMatch(mixed.roll.summary, /10\+ clean/i);
-
-  // High roll (6+6) -> CLEAN HIT
-  const hit = rollForPlan(plan, campaign2d6, () => 0.99);
-  assert.ok(hit.roll.tier === 'success' || hit.roll.tier === 'critical-success');
-  assert.match(hit.roll.summary, /· CLEAN HIT/);
+  // Clean hit (22 <= Target) -> CLEAN HIT
+  const hit = rollForPlan(plan, campaignD100, () => 0.22);
+  assert.equal(hit.roll.tier, 'success');
+  assert.match(hit.roll.summary, /· CLEAN HIT$/);
   assert.doesNotMatch(hit.roll.summary, /10\+ clean/i);
+
+  // Crit hit (05: tens=00, ones=5 -> <= 10 and <= Target) -> CRIT HIT
+  let critStep = 0;
+  const critHit = rollForPlan(plan, campaignD100, () => (critStep++ === 0 ? 0.01 : 0.55));
+  assert.equal(critHit.roll.total, 5);
+  assert.equal(critHit.roll.tier, 'critical-success');
+  assert.match(critHit.roll.summary, /· CRIT HIT$/);
+  assert.doesNotMatch(critHit.roll.summary, /10\+ clean/i);
 });
 
 test('maxed threat clock (6/6) and maxed pressure/resolve meter trigger immediate world escalations and reset cleanly', () => {
@@ -529,8 +537,8 @@ test('flashy stunts apply penalties in BOTH Gritty Realism and Pulp & Heroic, br
   const stuntChip = stuntPlan.modifiers.find((m) => m.label.includes('Stunt'));
   assert.ok(stuntChip && stuntChip.value < 0, `Expected negative stunt penalty even in Pulp & Heroic, got ${JSON.stringify(stuntChip)}`);
 
-  // Even on a clean hit, a flashy stunt breaks stealth, exposes you, and provokes the armed watchman
-  const hitRoll = rollForPlan(stuntPlan, pulpCamp, () => 0.99); // high 2d6 / d20 roll
+  // Even on a clean hit (d100 roll-under 05), a flashy stunt breaks stealth, exposes you, and provokes the armed watchman
+  const hitRoll = rollForPlan(stuntPlan, pulpCamp, () => 0.05);
   const res = commitResolvedTurn({
     campaign: pulpCamp,
     plan: stuntPlan,

@@ -79,39 +79,83 @@ class SoundEngine {
     osc.stop(now + 0.022);
   }
 
-  /** Multi-bounce polyhedral dice tumble on a wooden board */
+  /** Realistic multi-bounce twin percentile dice rattle across a felt-lined tabletop (~0.92s) */
   public playDiceTumble(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
 
     const now = ctx.currentTime;
-    const taps = [0, 0.045, 0.095, 0.155, 0.22, 0.295];
+    // Two offset bounce trains (Tens die + Ones die) with decelerating bounce cadence & pitch scatter
+    const taps: Array<{ offset: number; freq: number; amp: number; filterHz: number }> = [
+      { offset: 0.0, freq: 340, amp: 0.16, filterHz: 1180 },
+      { offset: 0.032, freq: 410, amp: 0.14, filterHz: 1420 },
+      { offset: 0.095, freq: 305, amp: 0.15, filterHz: 1080 },
+      { offset: 0.145, freq: 380, amp: 0.13, filterHz: 1320 },
+      { offset: 0.225, freq: 275, amp: 0.125, filterHz: 1020 },
+      { offset: 0.285, freq: 355, amp: 0.11, filterHz: 1260 },
+      { offset: 0.385, freq: 260, amp: 0.10, filterHz: 960 },
+      { offset: 0.455, freq: 330, amp: 0.09, filterHz: 1160 },
+      { offset: 0.565, freq: 245, amp: 0.075, filterHz: 890 },
+      { offset: 0.655, freq: 295, amp: 0.065, filterHz: 1040 },
+      { offset: 0.775, freq: 225, amp: 0.055, filterHz: 820 },
+      { offset: 0.875, freq: 255, amp: 0.048, filterHz: 910 },
+    ];
 
-    taps.forEach((offset, idx) => {
-      const t = now + offset;
+    taps.forEach((tap) => {
+      const t = now + tap.offset;
       const osc = ctx.createOscillator();
       const filter = ctx.createBiquadFilter();
       const gain = ctx.createGain();
 
       osc.type = 'triangle';
-      const baseFreq = 260 + ((idx * 73) % 190);
-      osc.frequency.setValueAtTime(baseFreq, t);
-      osc.frequency.exponentialRampToValueAtTime(95, t + 0.028);
+      const jitter = 0.94 + Math.random() * 0.12;
+      osc.frequency.setValueAtTime(tap.freq * jitter, t);
+      osc.frequency.exponentialRampToValueAtTime(92, t + 0.03);
 
       filter.type = 'bandpass';
-      filter.frequency.setValueAtTime(900 + idx * 140, t);
-      filter.Q.setValueAtTime(2.5, t);
+      filter.frequency.setValueAtTime(tap.filterHz, t);
+      filter.Q.setValueAtTime(2.6, t);
 
-      const amp = (0.14 - idx * 0.016) * this.volume;
-      gain.gain.setValueAtTime(Math.max(0.02, amp), t);
-      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.032);
+      gain.gain.setValueAtTime(Math.max(0.015, tap.amp * this.volume), t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.036);
 
       osc.connect(filter);
       filter.connect(gain);
       gain.connect(ctx.destination);
       osc.start(t);
-      osc.stop(t + 0.035);
+      osc.stop(t + 0.04);
     });
+  }
+
+  /** Crisp settle thud + subtle verdict tone when percentile dice land */
+  public playDiceSettle(outcome: 'hit' | 'mixed' | 'miss'): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = outcome === 'miss' ? 'sawtooth' : 'sine';
+
+    if (outcome === 'hit') {
+      osc.frequency.setValueAtTime(440, now);
+      osc.frequency.exponentialRampToValueAtTime(660, now + 0.14);
+    } else if (outcome === 'mixed') {
+      osc.frequency.setValueAtTime(360, now);
+      osc.frequency.exponentialRampToValueAtTime(320, now + 0.15);
+    } else {
+      osc.frequency.setValueAtTime(190, now);
+      osc.frequency.exponentialRampToValueAtTime(105, now + 0.18);
+    }
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.095 * this.volume, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.24);
   }
 
   /** Warm harmonic discovery / confirmation chime */

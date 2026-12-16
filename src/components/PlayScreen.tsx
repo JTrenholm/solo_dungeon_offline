@@ -7,7 +7,6 @@ import {
   Skull,
 } from 'lucide-react';
 import type {
-  ActionStance,
   AppSettings,
   CampaignState,
   CharacterProfile,
@@ -40,8 +39,7 @@ interface PlayScreenProps {
   onDismissAlert: () => void;
   onSubmitFreeform: (
     input: string,
-    explicitTargetLocationId?: string,
-    stance?: ActionStance
+    explicitTargetLocationId?: string
   ) => void;
   onUpdateSettings: (next: AppSettings) => void;
   onUndoTurn: () => void;
@@ -49,6 +47,7 @@ interface PlayScreenProps {
   onTogglePlayMode: () => void;
   onInjectWorldEvent: (eventText: string) => void;
   onImportAsset: (result: Extract<ParsedVaultResult, { ok: true }>) => Promise<void> | void;
+  onDeleteCustomWorld?: (worldId: string) => Promise<void> | void;
   onReturnToTitle: () => void;
 }
 
@@ -88,13 +87,14 @@ export const PlayScreen: React.FC<PlayScreenProps> = ({
   onTogglePlayMode,
   onInjectWorldEvent,
   onImportAsset,
+  onDeleteCustomWorld,
   onReturnToTitle,
 }) => {
   const [actionText, setActionText] = useState('');
-  const [stance, setStance] = useState<ActionStance>('standard');
   const [boardCollapsed, setBoardCollapsed] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuTab, setMenuTab] = useState<MenuTabId>('gear');
+  const [expandedTraceIds, setExpandedTraceIds] = useState<Record<string, boolean>>({});
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
@@ -358,6 +358,9 @@ export const PlayScreen: React.FC<PlayScreenProps> = ({
       } else if (lower === 'm') {
         e.preventDefault();
         openMenuAt('map');
+      } else if (lower === 'n') {
+        e.preventDefault();
+        openMenuAt('cast');
       } else if (lower === 'c') {
         e.preventDefault();
         openMenuAt('character');
@@ -384,7 +387,7 @@ export const PlayScreen: React.FC<PlayScreenProps> = ({
     const trimmed = actionText.trim();
     if (!trimmed || isDead || isNarrating) return;
     sfx.playTick();
-    onSubmitFreeform(trimmed, undefined, stance);
+    onSubmitFreeform(trimmed);
     setActionText('');
   };
 
@@ -483,7 +486,7 @@ export const PlayScreen: React.FC<PlayScreenProps> = ({
               setMenuOpen(true);
             }}
             aria-label="Open menu"
-            title="Open Pocket Menu (G/M/C/W/S or [ / ])"
+            title="Open Pocket Menu (G/M/N/C/W/S or [ / ])"
             className="min-h-[34px] min-w-[34px] rounded-lg border flex items-center justify-center transition-colors hover:opacity-90"
             style={{
               backgroundColor: 'var(--pg-bg)',
@@ -508,7 +511,6 @@ export const PlayScreen: React.FC<PlayScreenProps> = ({
             turnPulseKey={latestEntry?.id}
             hazardFlashTone={hazardFlashTone}
             onToggleCollapse={() => setBoardCollapsed((v) => !v)}
-            onPrefillAction={handlePrefill}
           />
         </div>
       )}
@@ -700,6 +702,53 @@ export const PlayScreen: React.FC<PlayScreenProps> = ({
                     ))}
                   </div>
                 )}
+
+                {/* Optional Brain Trace Readout (OFF by default, collapsible 1-line monospace) */}
+                {settings.showBrainTrace === true && entry.brainTrace && !entryRevealing && (
+                  <div
+                    className="pt-1"
+                    data-testid={isLatest ? 'brain-trace-readout' : 'brain-trace-card'}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sfx.playClick(1.04);
+                        setExpandedTraceIds((prev) => ({
+                          ...prev,
+                          [entry.id]: !prev[entry.id],
+                        }));
+                      }}
+                      aria-expanded={Boolean(expandedTraceIds[entry.id])}
+                      className="w-full text-left rounded-lg border px-2.5 py-1.5 font-mono text-[10px] leading-snug transition-colors"
+                      style={{
+                        backgroundColor: 'var(--pg-surface)',
+                        borderColor: 'var(--pg-border-subtle)',
+                        color: 'var(--pg-text-muted)',
+                      }}
+                    >
+                      <div className={expandedTraceIds[entry.id] ? 'break-words' : 'truncate'}>
+                        <span style={{ color: 'var(--pg-accent)' }}>TRACE</span>
+                        {' · '}Intent: {entry.brainTrace.intent}
+                        {' · '}Target: {entry.brainTrace.target}
+                        {' · '}Approach: {entry.brainTrace.approach.toUpperCase()}
+                        {' · '}Effect: {entry.brainTrace.effect}
+                        {' · '}Counter: {entry.brainTrace.counter}
+                      </div>
+                      {expandedTraceIds[entry.id] &&
+                        entry.brainTrace.details &&
+                        entry.brainTrace.details.length > 0 && (
+                          <div
+                            className="mt-1.5 pt-1.5 border-t space-y-0.5 text-[10px]"
+                            style={{ borderColor: 'var(--pg-border-subtle)' }}
+                          >
+                            {entry.brainTrace.details.map((line, idx) => (
+                              <div key={idx}>• {line}</div>
+                            ))}
+                          </div>
+                        )}
+                    </button>
+                  </div>
+                )}
               </article>
             );
           })}
@@ -743,60 +792,17 @@ export const PlayScreen: React.FC<PlayScreenProps> = ({
         </div>
       </main>
 
-      {/* 5. BOTTOM FREEFORM ACTION BAR + 3-WAY STANCE STRIP */}
+      {/* 5. BOTTOM FREEFORM ACTION BAR */}
       <footer
-        className="shrink-0 border-t px-3.5 sm:px-5 pt-2 pb-3"
+        className="shrink-0 border-t px-3.5 sm:px-5 py-2.5"
         style={{
           backgroundColor: 'var(--pg-surface)',
           borderColor: 'var(--pg-border-subtle)',
         }}
       >
-        <div className="max-w-2xl mx-auto space-y-2">
-          {/* Compact 3-way Stance Strip (Careful · Standard · Desperate) */}
-          <div className="flex items-center justify-between gap-2">
-            <div
-              role="radiogroup"
-              aria-label="Action approach"
-              className="inline-flex rounded-lg border p-0.5 text-[11px]"
-              style={{ borderColor: 'var(--pg-border)', backgroundColor: 'var(--pg-bg)' }}
-            >
-              {(
-                [
-                  { id: 'careful', label: 'Careful' },
-                  { id: 'standard', label: 'Standard' },
-                  { id: 'desperate', label: 'Desperate' },
-                ] as const
-              ).map((opt) => {
-                const active = stance === opt.id;
-                const activeBg =
-                  opt.id === 'desperate'
-                    ? 'var(--pg-danger)'
-                    : opt.id === 'careful'
-                      ? 'var(--pg-success)'
-                      : 'var(--pg-accent)';
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    onClick={() => {
-                      sfx.playClick(opt.id === 'desperate' ? 1.12 : 1.0);
-                      setStance(opt.id);
-                    }}
-                    className="min-h-[26px] px-2 sm:px-2.5 rounded-md font-medium transition-colors text-[10.5px] sm:text-[11px]"
-                    style={{
-                      backgroundColor: active ? activeBg : 'transparent',
-                      color: active ? '#0c0e13' : 'var(--pg-text-muted)',
-                    }}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            {isRevealing ? (
+        <div className="max-w-2xl mx-auto space-y-1.5">
+          {isRevealing && (
+            <div className="flex items-center justify-end">
               <button
                 type="button"
                 onClick={skipTypewriter}
@@ -806,21 +812,15 @@ export const PlayScreen: React.FC<PlayScreenProps> = ({
               >
                 Tap or press Space to skip
               </button>
-            ) : (
-              <span className="hidden sm:inline text-[10px] font-mono" style={{ color: 'var(--pg-text-muted)' }}>
-                / focus · G M C W S menu
-              </span>
-            )}
-          </div>
+            </div>
+          )}
 
-          {/* Pure Freeform Input + Send Button */}
+          {/* Pure Freeform Input + Act Button */}
           <form onSubmit={handleFormSubmit} className="flex items-center gap-2">
-            <label htmlFor="pg-action-input" className="sr-only">
-              What do you do?
-            </label>
             <input
               ref={inputRef}
               id="pg-action-input"
+              aria-label="What do you do?"
               type="text"
               value={actionText}
               disabled={isDead || isNarrating}
@@ -872,6 +872,7 @@ export const PlayScreen: React.FC<PlayScreenProps> = ({
         }}
         onInjectWorldEvent={onInjectWorldEvent}
         onImportAsset={onImportAsset}
+        onDeleteCustomWorld={onDeleteCustomWorld}
         onReturnToTitle={onReturnToTitle}
         roster={roster}
         customWorlds={customWorlds}

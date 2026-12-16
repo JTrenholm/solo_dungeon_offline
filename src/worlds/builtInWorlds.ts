@@ -1,6 +1,7 @@
 import type {
   AvatarConfig,
   CharacterFlaw,
+  CustomWorldMonsterSpec,
   SkillKey,
   SkillsMap,
   WorldPreset,
@@ -15,7 +16,14 @@ export const SKILL_META: Array<{ key: SkillKey; label: string; shortDesc: string
   { key: 'nerve', label: 'Nerve', shortDesc: 'Bluffing, coercion, poise under fire, command' },
 ];
 
-export const SKILL_POINT_BUDGET = 16;
+export {
+  SKILL_BASE_VALUE,
+  SKILL_BONUS_BUDGET,
+  SKILL_MIN_CREATION,
+  SKILL_MAX_CREATION,
+  SKILL_STEP,
+  SKILL_TOTAL_BUDGET,
+} from '../engine/scaleMigration';
 
 export interface ArchetypeTemplate {
   id: string;
@@ -31,37 +39,37 @@ export const BUILT_IN_FLAWS: CharacterFlaw[] = [
   {
     id: 'bad-knee',
     name: 'Bad Knee',
-    mechanicalEffect: 'Sprinting, climbing, or sudden evasive leaps risk lockup (-10% / -1 Agility under strain).',
+    mechanicalEffect: 'Sprinting, climbing, or sudden evasive leaps risk lockup (-15% Agility under strain).',
     triggerSkill: 'agility',
   },
   {
     id: 'wanted-face',
     name: 'Wanted Face',
-    mechanicalEffect: 'Patrols and informers recognize you quickly; failed social checks draw extra attention.',
+    mechanicalEffect: 'Patrols and informers recognize you quickly; failed social checks draw extra attention (-15% Nerve).',
     triggerSkill: 'nerve',
   },
   {
     id: 'shaky-hands',
     name: 'Shaky Hands',
-    mechanicalEffect: 'Delicate repairs, surgery, or steady aim under pressure suffer jitter (-10% / -1 Craft).',
+    mechanicalEffect: 'Delicate repairs, surgery, or steady aim under pressure suffer jitter (-10% Craft).',
     triggerSkill: 'craft',
   },
   {
     id: 'tunnel-vision',
     name: 'Tunnel Vision',
-    mechanicalEffect: 'When focused on one threat, flanking hazards or hidden watchers slip past (-10% / -1 Wits).',
+    mechanicalEffect: 'When focused on one threat, flanking hazards or hidden watchers slip past (-10% Wits).',
     triggerSkill: 'wits',
   },
   {
     id: 'old-ribs',
     name: 'Cracked Ribs',
-    mechanicalEffect: 'Heavy impacts wind you fast; rough physical exertion risks reopening old trauma.',
+    mechanicalEffect: 'Heavy impacts wind you fast; rough physical exertion risks reopening old trauma (-15% Grit).',
     triggerSkill: 'grit',
   },
   {
     id: 'short-fuse',
     name: 'Short Fuse',
-    mechanicalEffect: 'Provocation pushes you toward reckless force before checking exits.',
+    mechanicalEffect: 'Provocation pushes you toward reckless force before checking exits (-15% under confrontation).',
     triggerSkill: 'brawn',
   },
 ];
@@ -72,7 +80,7 @@ export const ARCHETYPE_TEMPLATES: ArchetypeTemplate[] = [
     name: 'Infiltrator',
     role: 'Ghost Courier',
     perk: 'Silent Footwork — First stealth move in a dark or dim room gains a clean edge.',
-    skills: { brawn: 1, agility: 5, grit: 2, wits: 3, craft: 3, nerve: 2 },
+    skills: { brawn: 40, agility: 75, grit: 45, wits: 65, craft: 55, nerve: 50 },
     suggestedFlawId: 'wanted-face',
     suggestedAvatar: {
       build: 'lean',
@@ -87,7 +95,7 @@ export const ARCHETYPE_TEMPLATES: ArchetypeTemplate[] = [
     name: 'Bruiser',
     role: 'Deck Enforcer',
     perk: 'Breaker\'s Leverage — Forcing doors, barricades, or grapples hits twice as hard.',
-    skills: { brawn: 5, agility: 2, grit: 4, wits: 2, craft: 1, nerve: 2 },
+    skills: { brawn: 75, agility: 50, grit: 70, wits: 45, craft: 40, nerve: 50 },
     suggestedFlawId: 'bad-knee',
     suggestedAvatar: {
       build: 'broad',
@@ -102,7 +110,7 @@ export const ARCHETYPE_TEMPLATES: ArchetypeTemplate[] = [
     name: 'Fixer',
     role: 'Broker & Smuggler',
     perk: 'Silver Ledger — Reading motives and cutting fast deals yields extra leverage.',
-    skills: { brawn: 1, agility: 2, grit: 2, wits: 4, craft: 2, nerve: 5 },
+    skills: { brawn: 35, agility: 50, grit: 45, wits: 70, craft: 55, nerve: 75 },
     suggestedFlawId: 'wanted-face',
     suggestedAvatar: {
       build: 'balanced',
@@ -117,7 +125,7 @@ export const ARCHETYPE_TEMPLATES: ArchetypeTemplate[] = [
     name: 'Medic',
     role: 'Field Surgeon',
     perk: 'Triage Kit — Stabilizing wounds and improvising remedies works even under dim light.',
-    skills: { brawn: 2, agility: 2, grit: 3, wits: 4, craft: 4, nerve: 1 },
+    skills: { brawn: 45, agility: 45, grit: 60, wits: 70, craft: 75, nerve: 35 },
     suggestedFlawId: 'shaky-hands',
     suggestedAvatar: {
       build: 'balanced',
@@ -243,6 +251,7 @@ export interface WorldGenerationPool {
   };
   clockTemplates: Array<{ name: string; segments: number; consequence: string }>;
   defaultGoals: string[];
+  monsterTemplates?: CustomWorldMonsterSpec[];
   dropEvidencePool?: Array<{
     title: string;
     detail: string;
@@ -420,6 +429,28 @@ export const WORLD_POOLS: Record<string, WorldGenerationPool> = {
       { name: 'Corsair Sweep', segments: 4, consequence: 'Armed boarding teams seal every central junction and sweep room by room.' },
     ],
     defaultGoals: WORLD_DEFAULT_GOALS['void-reaver-hijack'],
+    monsterTemplates: [
+      {
+        name: 'Hull-Breach Stalker Drone',
+        species: 'Rogue Security Automaton',
+        threat: 'HIGH',
+        traits: ['Sweeping thermal lens', 'Mag-claw limbs cling to bulkheads', 'Whirring servo hum'],
+        attackStyle: 'Lunges silently along deck ribs with twin arc-shears',
+        weakness: 'Blinding strobe glare, arcing conduit shock, or wedging its optical sensor',
+        habitat: 'Starboard Umbilical Tube',
+        portraitStyle: 'automaton',
+      },
+      {
+        name: 'Zero-G Cargo Leech Swarm',
+        species: 'Void Parasite Swarm',
+        threat: 'MODERATE',
+        traits: ['Chitinous hull-clings', 'Drawn to warm blood and metallic vibration'],
+        attackStyle: 'Surges out of ceiling vents in a snapping metallic cloud',
+        weakness: 'Open flame, flare heat, or pressurized coolant scatters the swarm',
+        habitat: 'Hydroponics Spine',
+        portraitStyle: 'swarm',
+      },
+    ],
     dropEvidencePool: [
       { title: 'Bloodied Airlock Keycard', detail: 'Overrides locked bulkhead hatches across the adjacent deck.', itemType: 'keycard' },
       { title: 'Cracked Patrol Slate', detail: 'Lists corsair sweep intervals and the lieutenant holding the bridge airgap.', itemType: 'note' },
@@ -559,6 +590,28 @@ export const WORLD_POOLS: Record<string, WorldGenerationPool> = {
       { name: 'Packet Ship Departure', segments: 4, consequence: 'The dispatch vessel weighs anchor with the unrecovered ledger aboard.' },
     ],
     defaultGoals: WORLD_DEFAULT_GOALS['shadows-of-1777'],
+    monsterTemplates: [
+      {
+        name: 'Dockside Sewer Mastiff',
+        species: 'Feral War-Hound',
+        threat: 'MODERATE',
+        traits: ['Iron-spiked leather collar', 'Hunts fresh blood scent through harbor fog'],
+        attackStyle: 'Charges low out of the mist to lock jaws onto a leg or weapon arm',
+        weakness: 'Tossed salted meat bait or sudden bullseye lantern fire breaks its charge',
+        habitat: 'Fly Market Wharf',
+        portraitStyle: 'beast',
+      },
+      {
+        name: 'Plague-Barge Wharf Rat Swarm',
+        species: 'Harbor Vermin Swarm',
+        threat: 'LOW',
+        traits: ['Slick brine-matted fur', 'Frenzied by spilled blood and loud scuffles'],
+        attackStyle: 'Pours from rotting pilings in a biting, chittering tide',
+        weakness: 'Fire, burning lamp oil, or clanging iron scatters the pack',
+        habitat: 'Coenties Slip Warehouse',
+        portraitStyle: 'swarm',
+      },
+    ],
     dropEvidencePool: [
       { title: 'Wax-Sealed Watch Pass', detail: 'Signed by a harbor provost; clears guarded street checkpoints.', itemType: 'keycard' },
       { title: 'Folded Cipher Dispatch', detail: 'Names the redcoat sergeant guarding the packet ship wharf.', itemType: 'note' },
@@ -698,6 +751,28 @@ export const WORLD_POOLS: Record<string, WorldGenerationPool> = {
       { name: 'Rival Guild Extraction', segments: 4, consequence: 'The Gilded Guild cracks the inner vault and collapses the causeway behind them.' },
     ],
     defaultGoals: WORLD_DEFAULT_GOALS['sunken-reliquary'],
+    monsterTemplates: [
+      {
+        name: 'Blind Drowned Bell-Hound',
+        species: 'Tidal Crypt Beast',
+        threat: 'HIGH',
+        traits: ['Barnacle-crusted pale hide', 'Eyeless skull — hunts purely by echo and water ripples'],
+        attackStyle: 'Explodes out of waist-deep brine with jagged salt-stained fangs',
+        weakness: 'Ringing bronze, tossing a stone across the water, or torch-smoke throws off its hunt',
+        habitat: 'Submerged Baptistery',
+        portraitStyle: 'abyssal',
+      },
+      {
+        name: 'Crypt-Tide Carapace Stalker',
+        species: 'Abyssal Ambush Predator',
+        threat: 'HIGH',
+        traits: ['Limestone-colored chitin', 'Clings upside-down beneath damp vaulted ribs'],
+        attackStyle: 'Drops from the ceiling with hooked scythe-limbs aimed for the throat',
+        weakness: 'Bright torchlight or open lantern fire drives it recoiling into deep shadow',
+        habitat: 'Salt-Caked Ossuary',
+        portraitStyle: 'stalker',
+      },
+    ],
     dropEvidencePool: [
       { title: 'Salt-Pitted Iron Cloister Key', detail: 'Turns the rusted wards on the inner reliquary and cistern gates.', itemType: 'key' },
       { title: 'Damp Vellum Tide Note', detail: 'Sketches the bell-wardens\' blind path and the sluice counterweight.', itemType: 'note' },
@@ -837,6 +912,28 @@ export const WORLD_POOLS: Record<string, WorldGenerationPool> = {
       { name: 'Syndicate Convoy Arrival', segments: 4, consequence: 'Two armored flatbed trucks roll into the yard with fresh gunmen.' },
     ],
     defaultGoals: WORLD_DEFAULT_GOALS['rustbelt-salvage'],
+    monsterTemplates: [
+      {
+        name: 'Rad-Boar Burrower',
+        species: 'Mutated Scrapyard Beast',
+        threat: 'HIGH',
+        traits: ['Slag-armored hide', 'Jagged tusks tangled with rusted rebar wire'],
+        attackStyle: 'Lowers its plated skull and barrels straight through flimsy cover',
+        weakness: 'Flare bangs, fire, or baiting it onto slick oil exposes its soft flank',
+        habitat: 'Scrap Compactor Yard',
+        portraitStyle: 'beast',
+      },
+      {
+        name: 'Scrap-Yard Sentinel Turret',
+        species: 'Rogue Security Automaton',
+        threat: 'HIGH',
+        traits: ['Sweeping red laser reticle', 'Bolted tripod chassis humming on frayed power'],
+        attackStyle: 'Locks onto movement in open light and fires short nail-rivet bursts',
+        weakness: 'Flanking from dark cover, smoke, or severing its trailing power cable disables it',
+        habitat: 'Substation 9',
+        portraitStyle: 'automaton',
+      },
+    ],
     dropEvidencePool: [
       { title: 'Magnetic Yard Gate Card', detail: 'Trips the roll-up security gates around the vault annex.', itemType: 'keycard' },
       { title: 'Grease-Stained Shift Sheet', detail: 'Marks lookout gaps and names the syndicate captain holding the vault.', itemType: 'note' },
@@ -876,7 +973,8 @@ export function createGenericPoolForCustomWorld(world: WorldPreset): WorldGenera
     hazardPool: [
       'Slick uneven footing',
       'Loose overhead debris',
-      'Exposed live wiring or trap-line',
+      'Sparking power cable',
+      'Taut wire snare',
       'Blind corner with echo distortion',
     ],
     cluePool: [
@@ -908,6 +1006,18 @@ export function createGenericPoolForCustomWorld(world: WorldPreset): WorldGenera
       { name: `${world.dangerLabel} Escalation`, segments: 6, consequence: 'Local forces lock down every exit and sweep the entire district.' },
       { name: 'Rival Faction Move', segments: 4, consequence: 'A rival crew seizes the primary objective before you reach it.' },
     ],
-    defaultGoals: RANDOM_CHARACTER_POOL.goals,
+    defaultGoals: world.defaultGoals && world.defaultGoals.length > 0 ? world.defaultGoals : RANDOM_CHARACTER_POOL.goals,
+    monsterTemplates: [
+      {
+        name: 'Tunnel Stalker',
+        species: 'Subterranean Predator',
+        threat: 'MODERATE',
+        traits: ['Pale reflective eyes', 'Tracks fresh blood and loud echoes'],
+        attackStyle: 'Strikes from deep shadow with hooked foreclaws',
+        weakness: 'Bright sudden light, open fire, or tossed bait throws off its ambush',
+        habitat: 'Back-Alley Cistern',
+        portraitStyle: 'stalker',
+      },
+    ],
   };
 }

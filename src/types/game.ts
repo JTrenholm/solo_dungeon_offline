@@ -623,7 +623,8 @@ export interface GraveyardRecord {
 export type LocalAiModelId =
   | 'none'
   | 'Llama-3.2-1B-Instruct-q4f16_1-MLC'
-  | 'Qwen3-1.7B-q4f16_1-MLC';
+  | 'Qwen3-1.7B-q4f16_1-MLC'
+  | 'onnx-community/Qwen2.5-0.5B-Instruct';
 
 export interface AppSettings {
   id: 'singleton';

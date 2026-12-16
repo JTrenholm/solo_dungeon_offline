@@ -216,12 +216,25 @@ export const StartScreen: React.FC<StartScreenProps> = ({
               </svg>
             </div>
 
-            <h1
-              className="text-4xl sm:text-5xl font-semibold tracking-tight leading-tight"
-              style={{ textWrap: 'balance' }}
-            >
-              Pocket Grimoire
-            </h1>
+            <div className="flex items-center gap-2.5 flex-wrap justify-center lg:justify-start">
+              <h1
+                className="text-4xl sm:text-5xl font-semibold tracking-tight leading-tight"
+                style={{ textWrap: 'balance' }}
+              >
+                Pocket Grimoire
+              </h1>
+              <span
+                data-testid="app-version-badge"
+                className="text-[11px] font-mono px-2 py-0.5 rounded-md border leading-none"
+                style={{
+                  borderColor: 'var(--pg-border)',
+                  color: 'var(--pg-text-muted)',
+                  backgroundColor: 'var(--pg-surface)',
+                }}
+              >
+                v2
+              </span>
+            </div>
             <p
               className="mt-3 text-sm sm:text-base max-w-md leading-relaxed"
               style={{ color: 'var(--pg-text-muted)' }}

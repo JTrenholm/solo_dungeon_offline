@@ -1,5 +1,5 @@
-/* Pocket Grimoire Service Worker — Same-Origin Cache-First, Never Intercepts Cross-Origin */
-const CACHE_NAME = 'pocket-grimoire-shell-v1';
+/* Pocket Grimoire Service Worker v2 — Network-First App Files + Offline Fallback, Never Intercepts Cross-Origin */
+const CACHE_NAME = 'pocket-grimoire-v2';
 
 const PRECACHE_URLS = [
   './',
@@ -67,7 +67,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Navigation requests: network-first with cached shell fallback so offline launches cleanly
+  // Navigation requests: Network-First with Offline Cache Fallback
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
@@ -86,14 +86,11 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin static assets: Cache-First with background fill
+  // Same-origin app files (HTML/JS/CSS/icons): Network-First with Offline Cache Fallback
+  // Ensures fresh updates always appear immediately online while staying 100% playable offline
   event.respondWith(
-    caches.match(request).then((cachedResponse) => {
-      if (cachedResponse) {
-        return cachedResponse;
-      }
-
-      return fetch(request).then((networkResponse) => {
+    fetch(request)
+      .then((networkResponse) => {
         if (
           networkResponse &&
           networkResponse.ok &&
@@ -105,7 +102,10 @@ self.addEventListener('fetch', (event) => {
           });
         }
         return networkResponse;
-      });
-    })
+      })
+      .catch(async () => {
+        const cachedResponse = await caches.match(request);
+        return cachedResponse || Response.error();
+      })
   );
 });

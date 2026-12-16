@@ -412,6 +412,17 @@ export const PlayScreen: React.FC<PlayScreenProps> = ({
           <span className="text-xs sm:text-sm font-semibold tracking-tight truncate">
             {campaign.world.name}
           </span>
+          <span
+            data-testid="app-version-badge"
+            className="text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0 leading-none"
+            style={{
+              borderColor: 'var(--pg-border)',
+              color: 'var(--pg-text-muted)',
+              backgroundColor: 'var(--pg-bg)',
+            }}
+          >
+            v2
+          </span>
           {campaign.combatState === 'COMBAT' && (
             <span
               className="text-[10px] font-mono font-bold uppercase shrink-0"

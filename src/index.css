@@ -1,0 +1,302 @@
+@import "tailwindcss";
+
+/* 1. Noir Slate (Default) + legacy obsidian-amber alias */
+:root,
+[data-palette="noir-slate"],
+[data-palette="obsidian-amber"] {
+  --pg-bg: #0c0e13;
+  --pg-surface: #131720;
+  --pg-surface-elevated: #1b212e;
+  --pg-border: #2a3242;
+  --pg-border-subtle: #1e2533;
+  --pg-text: #eef1f6;
+  --pg-text-muted: #94a0b5;
+  --pg-accent: #d99b26;
+  --pg-accent-strong: #ebb444;
+  --pg-accent-fg: #0c0e13;
+  --pg-danger: #d9534f;
+  --pg-success: #4ea878;
+  --pg-warning: #e09132;
+  --pg-board-bg: #0e121a;
+  --pg-board-grid: rgba(217, 155, 38, 0.08);
+}
+
+/* 2. Phosphor Green (Retro Terminal) + legacy slate-sage alias */
+[data-palette="phosphor-green"],
+[data-palette="slate-sage"] {
+  --pg-bg: #07100b;
+  --pg-surface: #0c1811;
+  --pg-surface-elevated: #12241a;
+  --pg-border: #1e3f2d;
+  --pg-border-subtle: #152e20;
+  --pg-text: #d7f7e2;
+  --pg-text-muted: #76ab8c;
+  --pg-accent: #3ddc84;
+  --pg-accent-strong: #6bf0a6;
+  --pg-accent-fg: #051109;
+  --pg-danger: #ef6461;
+  --pg-success: #3ddc84;
+  --pg-warning: #d8c24a;
+  --pg-board-bg: #08130d;
+  --pg-board-grid: rgba(61, 220, 132, 0.1);
+}
+
+/* 3. Amber CRT */
+[data-palette="amber-crt"] {
+  --pg-bg: #110b05;
+  --pg-surface: #1a1107;
+  --pg-surface-elevated: #26190a;
+  --pg-border: #473014;
+  --pg-border-subtle: #32210d;
+  --pg-text: #fbe7c2;
+  --pg-text-muted: #b8915c;
+  --pg-accent: #f5a623;
+  --pg-accent-strong: #ffc154;
+  --pg-accent-fg: #140c04;
+  --pg-danger: #e85d4a;
+  --pg-success: #9bc456;
+  --pg-warning: #f5a623;
+  --pg-board-bg: #140d05;
+  --pg-board-grid: rgba(245, 166, 35, 0.1);
+}
+
+/* 4. Bone & Ink (High-Contrast Paper) + legacy parchment-ink alias */
+[data-palette="bone-ink"],
+[data-palette="parchment-ink"] {
+  --pg-bg: #f4f0e6;
+  --pg-surface: #ebe5d6;
+  --pg-surface-elevated: #ffffff;
+  --pg-border: #cbc1ac;
+  --pg-border-subtle: #dad2c0;
+  --pg-text: #171511;
+  --pg-text-muted: #575044;
+  --pg-accent: #8f4714;
+  --pg-accent-strong: #6e350d;
+  --pg-accent-fg: #ffffff;
+  --pg-danger: #b52b27;
+  --pg-success: #216e49;
+  --pg-warning: #a8620c;
+  --pg-board-bg: #e5decc;
+  --pg-board-grid: rgba(143, 71, 20, 0.1);
+}
+
+/* 5. Bloodline (Crimson Noir) + legacy crimson-night alias */
+[data-palette="bloodline"],
+[data-palette="crimson-night"] {
+  --pg-bg: #110a0c;
+  --pg-surface: #1a1013;
+  --pg-surface-elevated: #26161b;
+  --pg-border: #42242c;
+  --pg-border-subtle: #301a20;
+  --pg-text: #f7ecef;
+  --pg-text-muted: #b5929b;
+  --pg-accent: #d94854;
+  --pg-accent-strong: #f06570;
+  --pg-accent-fg: #14080a;
+  --pg-danger: #ff5765;
+  --pg-success: #5ea87e;
+  --pg-warning: #e59c47;
+  --pg-board-bg: #140c0e;
+  --pg-board-grid: rgba(217, 72, 84, 0.1);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--pg-bg);
+  color: var(--pg-text);
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+code,
+kbd,
+pre,
+.font-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom crisp scrollbars matching current palette */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--pg-border);
+  border-radius: 3px;
+}
+
+/* Subtle tactile transitions & SVG Play Board atmospheric animations */
+@keyframes pg-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes pg-slide-left {
+  from {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes pg-laser-sweep {
+  0%,
+  100% {
+    transform: rotate(-10deg);
+    opacity: 0.55;
+  }
+  50% {
+    transform: rotate(10deg);
+    opacity: 0.9;
+  }
+}
+
+@keyframes pg-smoke-drift {
+  0%,
+  100% {
+    transform: translateX(0px);
+    opacity: 0.24;
+  }
+  50% {
+    transform: translateX(18px);
+    opacity: 0.42;
+  }
+}
+
+@keyframes pg-hazard-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+@keyframes pg-cursor-blink {
+  0%,
+  48% {
+    opacity: 1;
+  }
+  52%,
+  100% {
+    opacity: 0.12;
+  }
+}
+
+@keyframes pg-board-flash {
+  0% {
+    opacity: 0;
+  }
+  28% {
+    opacity: 0.34;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes pg-chips-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.pg-animate-in {
+  animation: pg-fade-up 200ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.pg-slide-in {
+  animation: pg-slide-left 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.pg-laser-sweep {
+  transform-box: fill-box;
+  transform-origin: center top;
+  animation: pg-laser-sweep 4.2s ease-in-out infinite;
+}
+
+.pg-smoke-drift {
+  animation: pg-smoke-drift 6.5s ease-in-out infinite;
+}
+
+.pg-hazard-pulse {
+  animation: pg-hazard-pulse 2.2s ease-in-out infinite;
+}
+
+.pg-cursor-blink {
+  animation: pg-cursor-blink 0.82s steps(2, start) infinite;
+}
+
+.pg-board-flash {
+  animation: pg-board-flash 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.pg-chips-reveal {
+  animation: pg-chips-reveal 260ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.pg-room-anchor {
+  color: color-mix(in srgb, var(--pg-accent) 42%, var(--pg-text));
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: color-mix(in srgb, var(--pg-accent) 60%, transparent);
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.5px;
+  transition: color 160ms ease, text-decoration-color 160ms ease;
+}
+
+.pg-room-anchor:hover {
+  color: var(--pg-accent);
+  text-decoration-color: var(--pg-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pg-animate-in,
+  .pg-slide-in,
+  .pg-laser-sweep,
+  .pg-smoke-drift,
+  .pg-hazard-pulse,
+  .pg-cursor-blink,
+  .pg-board-flash,
+  .pg-chips-reveal {
+    animation: none;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+  }
+}

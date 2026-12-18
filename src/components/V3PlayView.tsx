@@ -30,7 +30,10 @@ import {
 } from 'lucide-react';
 import type { AppSettings, DiceMode } from '../types/game';
 import { sfx } from '../audio/sfx';
-import type { PreRollContract } from '../sim/actionCompiler';
+import {
+  recompileContractWithOverride,
+  type PreRollContract,
+} from '../sim/actionCompiler';
 import type { AssetKind, SimAsset, StimulusType, WorldTrackerDef } from '../sim/types';
 import {
   STIMULUS_TYPES,
@@ -461,7 +464,14 @@ export function V3PlayView({
   const diceMode: DiceMode = settings.diceMode === 'physical' ? 'physical' : 'virtual-3d';
 
   /** Synchronous < 1 ms compilation (zero ML/WASM allocation on mobile!) */
-  const handleCompileInput = (rawText: string) => {
+  const handleCompileInput = (
+    rawText: string,
+    override?: {
+      overrideStimulus?: StimulusType;
+      overrideTargetActorId?: string | null;
+      overrideTargetExitId?: string | null;
+    }
+  ) => {
     const trimmed = rawText.trim();
     if (!trimmed || campaign.status !== 'ALIVE') return;
 
@@ -476,7 +486,7 @@ export function V3PlayView({
     }
 
     sfx.playClick(1.06);
-    const compiled = compileV3Action(campaign, trimmed);
+    const compiled = compileV3Action(campaign, trimmed, override);
     setPendingRawInput(trimmed);
     setPendingContract(compiled);
     setPredictedStimulus(compiled.stimulus ?? null);
@@ -496,18 +506,32 @@ export function V3PlayView({
   }) => {
     if (!pendingContract) return;
     const baseInput = pendingRawInput || draftInput || 'take action';
-    const nextStimulus = patch.overrideStimulus ?? pendingContract.stimulus;
-    const next = compileV3Action(campaign, baseInput, {
-      overrideStimulus: nextStimulus,
-      overrideTargetActorId:
-        patch.overrideTargetActorId !== undefined
-          ? patch.overrideTargetActorId
-          : pendingContract.targetActorId,
-      overrideTargetExitId:
-        patch.overrideTargetExitId !== undefined
-          ? patch.overrideTargetExitId
-          : pendingContract.targetExitId,
-    });
+    const next = recompileContractWithOverride(
+      campaign.world,
+      pendingContract,
+      patch.overrideStimulus,
+      patch.overrideTargetActorId,
+      campaign.player.currentNodeId,
+      {
+        skills: campaign.player.skills,
+        inventory: campaign.player.inventory,
+        vitality: campaign.player.vitality,
+        maxVitality: campaign.player.maxVitality,
+        knownRumorIds: campaign.player.knownRumorIds,
+        crewActorIds: campaign.player.crewActorIds,
+        tacticalAdvantage: campaign.player.activeSetup
+          ? {
+              label: campaign.player.activeSetup.label,
+              delta: campaign.player.activeSetup.bonus,
+              targetActorId: campaign.player.activeSetup.targetActorId ?? null,
+            }
+          : null,
+      },
+      {
+        rawInput: baseInput,
+        overrideTargetExitId: patch.overrideTargetExitId,
+      }
+    );
     setPendingContract(next);
     if (patch.overrideStimulus && predictedStimulus && patch.overrideStimulus !== predictedStimulus) {
       setOverrodeStimulus(true);
@@ -1350,30 +1374,35 @@ export function V3PlayView({
                         {
                           label: 'Inspect',
                           icon: Eye,
+                          stimulus: 'INSPECT' as StimulusType,
                           prompt: `Observe ${targetActor.name} closely for clues or tells`,
                           tone: 'border-sky-400/45 text-sky-200 bg-sky-500/12',
                         },
                         {
                           label: 'Talk',
                           icon: MessageSquare,
+                          stimulus: 'DELIVER_CLAIM' as StimulusType,
                           prompt: `Speak with ${targetActor.name} and press for information`,
                           tone: 'border-emerald-400/45 text-emerald-200 bg-emerald-500/12',
                         },
                         {
                           label: 'Offer Deal',
                           icon: Sparkles,
+                          stimulus: 'OFFER_DEAL' as StimulusType,
                           prompt: `Offer ${targetActor.name} a mutually profitable deal`,
                           tone: 'border-amber-400/45 text-amber-200 bg-amber-500/12',
                         },
                         {
                           label: 'Coerce',
                           icon: Crosshair,
+                          stimulus: 'COERCE' as StimulusType,
                           prompt: `Corner and pressure ${targetActor.name} to comply`,
                           tone: 'border-orange-400/45 text-orange-200 bg-orange-500/12',
                         },
                         {
                           label: 'Strike',
                           icon: Swords,
+                          stimulus: 'STRIKE' as StimulusType,
                           prompt: `Strike ${targetActor.name} before they can react`,
                           tone: 'border-rose-400/50 text-rose-200 bg-rose-500/14',
                         },
@@ -1403,7 +1432,10 @@ export function V3PlayView({
                                   type="button"
                                   onClick={() => {
                                     setDraftInput(qp.prompt);
-                                    handleCompileInput(qp.prompt);
+                                    handleCompileInput(qp.prompt, {
+                                      overrideStimulus: qp.stimulus,
+                                      overrideTargetActorId: targetActor.id,
+                                    });
                                     setSelectedActorId(null);
                                   }}
                                   className={`pg-btn-tactile inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-mono font-bold cursor-pointer whitespace-nowrap ${qp.tone}`}
@@ -1523,7 +1555,12 @@ export function V3PlayView({
                       <button
                         key={ex.id}
                         type="button"
-                        onClick={() => handleCompileInput(`Slip quietly toward ${ex.name}`)}
+                        onClick={() =>
+                          handleCompileInput(`Slip quietly toward ${ex.name}`, {
+                            overrideStimulus: 'TRAVERSE',
+                            overrideTargetExitId: ex.id,
+                          })
+                        }
                         className="pg-medallion rounded-xl border px-2.5 py-2 text-left flex items-center justify-between gap-2 cursor-pointer"
                         style={{ borderColor: 'var(--pg-border)' }}
                       >
@@ -2337,7 +2374,9 @@ export function V3PlayView({
                             type="button"
                             onClick={() => {
                               setDraftInput(pivot.promptText);
-                              handleCompileInput(pivot.promptText);
+                              handleCompileInput(pivot.promptText, {
+                                overrideStimulus: pivot.stimulus,
+                              });
                             }}
                             className="text-[11px] font-mono px-2.5 py-1 rounded-lg border border-amber-400/55 bg-amber-500/15 text-amber-100 cursor-pointer pg-btn-tactile"
                             data-testid={`preroll-pivot-${idx}`}
@@ -2378,9 +2417,12 @@ export function V3PlayView({
                           type="button"
                           onClick={() => {
                             setDraftInput(pivot.promptText);
-                            handleCompileInput(pivot.promptText);
+                            handleCompileInput(pivot.promptText, {
+                              overrideStimulus: pivot.stimulus,
+                            });
                           }}
                           className="text-[11px] font-mono px-2.5 py-1 rounded-lg border border-slate-500/55 bg-slate-700/50 text-slate-100 cursor-pointer pg-btn-tactile"
+                          data-testid={`preroll-ambiguous-pivot-${idx}`}
                         >
                           ↪ {pivot.label}
                         </button>
@@ -2444,7 +2486,7 @@ export function V3PlayView({
                     Override:
                   </span>
                   {STIMULUS_TYPES.map((st) => {
-                    const active = pendingContract.stimulus === st;
+                    const active = !isAmbiguousIntent && pendingContract.stimulus === st;
                     return (
                       <button
                         key={st}

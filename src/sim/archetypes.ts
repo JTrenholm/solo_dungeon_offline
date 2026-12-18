@@ -597,7 +597,11 @@ export function applyBackstoryToCampaign(
       const rumId = `rum_backstory_${nextWorld.tick}_${nextWorld.rumors.length + 1}`;
       const rivalNode =
         nextWorld.nodes.find((n) => n.id === rival.locationId)?.name ?? blueprint.title;
-      const rumText = `${rival.name} (${rival.role}) holds an old blood-score against ${state.player.name} and was last spotted near ${rivalNode}.`;
+      const locationPhrase =
+        rival.locationId === state.player.currentNodeId
+          ? `is already here in ${rivalNode}`
+          : `was last spotted in ${rivalNode}`;
+      const rumText = `${rival.name} (${rival.role}) holds an old blood-score against ${state.player.name} and ${locationPhrase}.`;
       nextWorld.rumors.push({
         id: rumId,
         eventId: nextWorld.history[nextWorld.history.length - 1]?.id ?? 'evt_backstory',

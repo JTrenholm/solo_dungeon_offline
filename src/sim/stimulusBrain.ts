@@ -236,6 +236,44 @@ const STOP_WORDS = new Set([
   'does',
 ]);
 
+function stemToKnownLexicon(tok: string): string | null {
+  if (tok.length < 4 || tok.startsWith('[') || STOP_WORDS.has(tok)) return null;
+  if (BASE_WEIGHTS.weights[tok] || localDeltaCache[tok]) return null;
+
+  const candidates: string[] = [];
+  if (tok.endsWith('ing') && tok.length >= 6) {
+    const base = tok.slice(0, -3);
+    candidates.push(base, `${base}e`);
+    if (base.length >= 3 && base[base.length - 1] === base[base.length - 2]) {
+      candidates.push(base.slice(0, -1));
+    }
+  } else if (tok.endsWith('ied') && tok.length >= 5) {
+    candidates.push(`${tok.slice(0, -3)}y`);
+  } else if (tok.endsWith('ed') && tok.length >= 5) {
+    const base = tok.slice(0, -2);
+    candidates.push(base, `${base}e`);
+    if (base.length >= 3 && base[base.length - 1] === base[base.length - 2]) {
+      candidates.push(base.slice(0, -1));
+    }
+  } else if (tok.endsWith('es') && tok.length >= 5) {
+    candidates.push(tok.slice(0, -2), tok.slice(0, -1));
+  } else if (tok.endsWith('s') && tok.length >= 4 && !tok.endsWith('ss')) {
+    candidates.push(tok.slice(0, -1));
+  }
+
+  for (const cand of candidates) {
+    if (cand.length < 3) continue;
+    if (
+      BASE_WEIGHTS.weights[cand] ||
+      localDeltaCache[cand] ||
+      BASE_WEIGHTS.weights[`${cand} [TARGET]`]
+    ) {
+      return cand;
+    }
+  }
+  return null;
+}
+
 /**
  * Extracts deterministic unigram stems, meaningful bigrams (including universal role tokens),
  * and structural `feat:*` tags from an anonymized skeleton.
@@ -261,17 +299,24 @@ export function extractBrainFeatures(
 
   const features = new Set<string>();
   const contentTokens: string[] = [];
+  const stemmedContentTokens: string[] = [];
 
   for (const tok of rawTokens) {
     if (tok.startsWith('[')) {
       features.add(tok);
       contentTokens.push(tok);
+      stemmedContentTokens.push(tok);
       continue;
     }
     if (tok.length >= 2) {
       features.add(tok);
+      const stem = stemToKnownLexicon(tok);
+      if (stem && (BASE_WEIGHTS.weights[stem] || localDeltaCache[stem])) {
+        features.add(stem);
+      }
       if (!STOP_WORDS.has(tok)) {
         contentTokens.push(tok);
+        stemmedContentTokens.push(stem ?? tok);
       }
     }
   }
@@ -284,6 +329,14 @@ export function extractBrainFeatures(
   // Content-only bigrams (captures "tell [TARGET]", "shoot [SELF]", "pressure seal")
   for (let i = 0; i < contentTokens.length - 1; i++) {
     features.add(`${contentTokens[i]} ${contentTokens[i + 1]}`);
+  }
+
+  // Stemmed content bigrams (only if present in lexicon, e.g. "cornering [TARGET]" -> "corner [TARGET]")
+  for (let i = 0; i < stemmedContentTokens.length - 1; i++) {
+    const bg = `${stemmedContentTokens[i]} ${stemmedContentTokens[i + 1]}`;
+    if (BASE_WEIGHTS.weights[bg] || localDeltaCache[bg]) {
+      features.add(bg);
+    }
   }
 
   for (const feat of syntaxFeatures) {
@@ -383,13 +436,15 @@ export function classifyStimulus(
     syntaxFeatures.includes('feat:hold_fire') ||
     syntaxFeatures.includes('feat:has_exit') ||
     syntaxFeatures.includes('feat:has_subject') ||
-    syntaxFeatures.includes('feat:has_proof');
+    syntaxFeatures.includes('feat:has_proof') ||
+    syntaxFeatures.includes('feat:target_in_room') ||
+    syntaxFeatures.includes('feat:has_asset');
 
   // OOD Evidence Gate: empty/whitespace, gibberish, pure flavor emotes, or out-of-setting fantasy verbs
   const isLowEvidence =
     skeleton.trim().length === 0 ||
     (matchedLexicalWeight < 0.45 && !syntaxFeatures.includes('feat:self_talk')) ||
-    (bestProb < 0.3 && !hasForcingEntitySlot);
+    (bestProb < 0.25 && matchedLexicalWeight < 1.5 && !hasForcingEntitySlot);
 
   const finalStimulus: StimulusType = isLowEvidence
     ? syntaxFeatures.includes('feat:self_target')

@@ -392,6 +392,48 @@ function buildSafeNoTargetPivots(currentNode: SimNode): SuggestedPivot[] {
   ];
 }
 
+const OOD_EMOTE_BLOCKLIST_REGEX =
+  /\b(?:backflip(?:ping|s)?|danc(?:e|ing|es)|star(?:e|ing|es)|summon(?:ing|s)?|dragon|wizard|fireball|teleport(?:ing|s)?|asdfghjkl)\b/i;
+
+const ENTITY_FALLBACK_STOP_WORDS = new Set([
+  'i',
+  'a',
+  'an',
+  'the',
+  'to',
+  'of',
+  'on',
+  'in',
+  'at',
+  'is',
+  'are',
+  'for',
+  'with',
+  'my',
+  'your',
+  'his',
+  'her',
+  'their',
+  'it',
+  'that',
+  'this',
+  'and',
+  'or',
+  'but',
+  'by',
+  'just',
+]);
+
+function hasPlausibleNonOodVerb(skeleton: string): boolean {
+  const words = skeleton
+    .replace(/\[(SELF|TARGET|SUBJECT|EXIT|ASSET|ROOM|FACTION)\]/gi, ' ')
+    .replace(/[^a-z\s]/gi, ' ')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !ENTITY_FALLBACK_STOP_WORDS.has(w));
+  return words.some((w) => /[aeiouy]/.test(w));
+}
+
 function compileCoreContract(
   rawInput: string,
   world: SimWorld,
@@ -460,14 +502,15 @@ function compileCoreContract(
     : null;
 
   // Resolve connected exit
+  const firewallBoundExit: SimNode | null = firewall.slots.exitId
+    ? connectedExits.find((e) => e.id === firewall.slots.exitId) ?? null
+    : null;
   let targetExit: SimNode | null =
     options.overrideTargetExitId !== undefined
       ? options.overrideTargetExitId
         ? connectedExits.find((e) => e.id === options.overrideTargetExitId) ?? null
         : null
-      : firewall.slots.exitId
-        ? connectedExits.find((e) => e.id === firewall.slots.exitId) ?? null
-        : null;
+      : firewallBoundExit;
 
   if (stimulus === 'TRAVERSE' && !targetExit && connectedExits.length > 0) {
     targetExit = connectedExits[0];
@@ -511,6 +554,10 @@ function compileCoreContract(
   // Update bound slots with any resolved override/clue
   const finalSlots: BoundSlots = {
     ...firewall.slots,
+    targetKind:
+      options.overrideTargetActorId && targetActor
+        ? 'ACTOR'
+        : firewall.slots.targetKind,
     targetActorId: targetActor?.id ?? null,
     exitId: targetExit?.id ?? null,
     assetId: usedAsset?.id ?? firewall.slots.assetId,
@@ -531,7 +578,7 @@ function compileCoreContract(
   const modifiers: ContractModifier[] = [];
   const affordanceChain: string[] = [];
 
-  const skill = chooseSkillForStimulus(stimulus, finalSlots.restraints, usedAsset);
+  let skill = chooseSkillForStimulus(stimulus, finalSlots.restraints, usedAsset);
   let baseChance = 55;
   let finalChance = 55;
   let hostile = stimulus === 'STRIKE' || stimulus === 'MANIPULATE_ENV';
@@ -540,14 +587,44 @@ function compileCoreContract(
 
   const actorLabel = targetActor ? targetActor.name : 'local opposition';
   const subjectLabel = subjectActor ? subjectActor.name : 'the rival';
-  const exitLabel = targetExit ? targetExit.name : 'the next corridor';
+  let exitLabel = targetExit ? targetExit.name : 'the next corridor';
   const assetLabel = usedAsset ? usedAsset.name : 'the target object';
+
+  // Never false-block clear bound-entity actions unless the input is an explicit OOD/emote/gibberish
+  let routedLowEvidenceEntity = false;
+  if (
+    !options.overrideStimulus &&
+    !options.overridePrimitive &&
+    classification.lowEvidence &&
+    !OOD_EMOTE_BLOCKLIST_REGEX.test(firewall.attemptClause) &&
+    hasPlausibleNonOodVerb(firewall.anonymizedSkeleton)
+  ) {
+    if (firewallBoundExit && !firewall.slots.restraints.stayInRoom) {
+      stimulus = 'TRAVERSE';
+      targetExit = firewallBoundExit;
+      finalSlots.exitId = firewallBoundExit.id;
+      exitLabel = firewallBoundExit.name;
+      routedLowEvidenceEntity = true;
+    } else if (usedAsset) {
+      stimulus = 'TRANSFER_ITEM';
+      routedLowEvidenceEntity = true;
+    } else if (targetActor) {
+      stimulus = 'DELIVER_CLAIM';
+      routedLowEvidenceEntity = true;
+    }
+    if (routedLowEvidenceEntity) {
+      primitive = mapStimulusToPrimitive(stimulus);
+      skill = chooseSkillForStimulus(stimulus, finalSlots.restraints, usedAsset);
+      hostile = false;
+    }
+  }
 
   // --- TYPE-CHECK 0: LOW-EVIDENCE / OOD / EMOTE ABSTENTION ---
   if (
     !options.overrideStimulus &&
     !options.overridePrimitive &&
-    classification.lowEvidence
+    classification.lowEvidence &&
+    !routedLowEvidenceEntity
   ) {
     feasibility = 'AMBIGUOUS_INTENT';
     hostile = false;
@@ -996,6 +1073,140 @@ export async function compilePlayerActionAsync(
     miniLmVec,
     engineMode
   );
+}
+
+export interface OverridePlayerState {
+  skills: {
+    force: number;
+    stealth: number;
+    tech: number;
+    social: number;
+    wits: number;
+  };
+  inventory: SimAsset[];
+  vitality?: number;
+  maxVitality?: number;
+  knownRumorIds?: string[];
+  crewActorIds?: string[];
+  tacticalAdvantage?: TacticalAdvantage | null;
+}
+
+function mapSimSkillToOverrideKey(skill: SimSkill): keyof OverridePlayerState['skills'] {
+  switch (skill) {
+    case 'Brawn':
+    case 'Grit':
+      return 'force';
+    case 'Agility':
+      return 'stealth';
+    case 'Craft':
+      return 'tech';
+    case 'Nerve':
+      return 'social';
+    case 'Wits':
+      return 'wits';
+  }
+}
+
+/**
+ * Recompiles an existing PreRollContract when the player taps an Override intent chip
+ * or changes the Target/Exit dropdown. Immediately clears AMBIGUOUS_INTENT, re-checks
+ * real physical blockers (such as NO_TARGET_PRESENT), and applies the player's real skill %.
+ */
+export function recompileContractWithOverride(
+  world: SimWorld,
+  contract: PreRollContract,
+  overrideStimulus: StimulusType | null | undefined,
+  overrideTargetActorId: string | null | undefined,
+  playerNodeId: string,
+  playerState: OverridePlayerState,
+  extra?: {
+    rawInput?: string;
+    overrideTargetExitId?: string | null;
+  }
+): PreRollContract {
+  const currentNode =
+    world.nodes.find((n) => n.id === playerNodeId) ?? world.nodes[0];
+  const localActors = world.actors.filter(
+    (a) => a.alive && a.status !== 'DEAD' && a.locationId === currentNode.id
+  );
+
+  let resolvedStimulus: StimulusType =
+    overrideStimulus ?? contract.stimulus ?? 'INSPECT';
+
+  // If the player picked an actor from the dropdown while stuck in AMBIGUOUS_INTENT,
+  // promote the fallback INSPECT stimulus to DELIVER_CLAIM so rolling unlocks immediately.
+  if (
+    !overrideStimulus &&
+    contract.feasibility === 'AMBIGUOUS_INTENT' &&
+    overrideTargetActorId
+  ) {
+    resolvedStimulus = 'DELIVER_CLAIM';
+  }
+
+  const actorRequired: StimulusType[] = [
+    'STRIKE',
+    'DELIVER_CLAIM',
+    'COERCE',
+    'OFFER_DEAL',
+  ];
+
+  let resolvedTargetActorId: string | null | undefined =
+    overrideTargetActorId !== undefined
+      ? overrideTargetActorId
+      : contract.targetActorId;
+
+  // When tapping an actor-required override chip in an occupied room with no actor yet bound,
+  // auto-bind the first living local actor instead of bouncing into NO_TARGET_PRESENT.
+  if (
+    resolvedTargetActorId == null &&
+    overrideTargetActorId === undefined &&
+    actorRequired.includes(resolvedStimulus) &&
+    localActors.length > 0
+  ) {
+    resolvedTargetActorId =
+      (localActors.find((a) => a.status === 'FREE') ?? localActors[0]).id;
+  }
+
+  const baseInput =
+    (extra?.rawInput ?? contract.attemptClause ?? '').trim() || 'take action';
+
+  const recompiled = compileCoreContract(
+    baseInput,
+    world,
+    playerNodeId,
+    playerState.inventory,
+    {
+      overrideStimulus: resolvedStimulus,
+      overrideTargetActorId: resolvedTargetActorId,
+      overrideTargetExitId:
+        extra?.overrideTargetExitId !== undefined
+          ? extra.overrideTargetExitId
+          : contract.targetExitId,
+      knownRumorIds: playerState.knownRumorIds,
+      crewActorIds: playerState.crewActorIds,
+      playerVitality: playerState.vitality,
+      playerMaxVitality: playerState.maxVitality,
+      tacticalAdvantage: playerState.tacticalAdvantage ?? null,
+    }
+  );
+
+  if (
+    recompiled.feasibility === 'SELF_TARGETED' ||
+    recompiled.feasibility === 'AMBIGUOUS_INTENT'
+  ) {
+    return recompiled;
+  }
+
+  const skillKey = mapSimSkillToOverrideKey(recompiled.skill);
+  const skillValue = clamp(playerState.skills[skillKey], 15, 90);
+  const totalDelta = recompiled.modifiers.reduce((sum, m) => sum + m.delta, 0);
+  const finalChance = clamp(skillValue + totalDelta, 10, 95);
+
+  return {
+    ...recompiled,
+    baseChance: skillValue,
+    finalChance,
+  };
 }
 
 function classifyD100Roll(roll: number, finalChance: number): RollOutcomeTier {

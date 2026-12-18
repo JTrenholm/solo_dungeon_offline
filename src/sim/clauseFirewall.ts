@@ -73,7 +73,29 @@ const ENV_OBJECT_REGEX =
   /\b(?:vent|airlock|seal|bulkhead|relay|power|lights|fuse|conduit|valve|pipe|pipes|fuel|tank|console|panel|lock|door|hatch|grate|pressure|sprinkler|alarm|circuit|wiring|reactor|scrubber|barricade)\b/i;
 
 const SPEECH_CLAIM_REGEX =
-  /\b(?:tell|warn|inform|accuse|frame|rat|tip\s+off|whisper|report|claim|say\s+to|reveal\s+to|convince|alert|snitch|expose|blab|leak)\b/i;
+  /\b(?:tell|talk|speak|ask|chat|question|interrogate|confront|greet|gossip|spread|warn|inform|accuse|frame|rat|tip\s+off|whisper|report|claim|say\s+to|reveal\s+to|convince|alert|snitch|expose|blab|leak)\b/i;
+
+const PRESENT_PERSON_REF_REGEX =
+  /\b(him|her|them|person|guy|woman|man|contact|stranger|someone|target|foe|enemy|rival)\b/i;
+
+const ROLE_STOP_WORDS = new Set([
+  'high',
+  'corp',
+  'free',
+  'iron',
+  'dark',
+  'deep',
+  'gold',
+  'deck',
+  'dock',
+  'crew',
+  'ship',
+  'city',
+  'void',
+  'star',
+  'neon',
+  'duke',
+]);
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -115,10 +137,10 @@ function isClueMatchingActor(asset: SimAsset, actor: SimActor): boolean {
 function sanitizeLiteralPlaceholderTokens(raw: string): string {
   return raw.replace(LITERAL_PLACEHOLDER_TOKEN_REGEX, (_match, tok: string) => {
     const upper = tok.toUpperCase();
-    if (upper === 'EXIT' || upper === 'ROOM') return 'somewhere';
-    if (upper === 'ASSET') return 'something';
+    if (upper === 'EXIT' || upper === 'ROOM') return 'nowhere';
+    if (upper === 'ASSET') return 'nothing';
     if (upper === 'FACTION') return 'the group';
-    return 'someone';
+    return 'redacted';
   });
 }
 
@@ -300,6 +322,7 @@ export function parseAttemptFirewall(
   let targetActorId: string | null = null;
   let subjectActorId: string | null = null;
   let missingTargetLabel: string | null = null;
+  let matchedTargetSurface: string | null = null;
   let exitId: string | null = null;
   let assetId: string | null = null;
   let proofAssetId: string | null = null;
@@ -369,59 +392,82 @@ export function parseAttemptFirewall(
         subjectActorId = first.actor.id;
       }
     } else {
-      let matchedRoleWord: string | null = null;
-      let matchedRoleIndex = Infinity;
-      for (const roleWord of GENERIC_ROLE_WORDS) {
-        const idx = findWholePhraseIndex(scoringClause, roleWord);
-        if (idx >= 0 && idx < matchedRoleIndex) {
-          matchedRoleIndex = idx;
-          matchedRoleWord = roleWord;
+      // 4B-2. Match partial role words directly against living local actors' role titles FIRST
+      let localByRoleToken: { actor: SimActor; token: string; index: number } | null = null;
+      for (const actor of localActors) {
+        const roleTokens = normalizeForMatch(actor.role)
+          .split(' ')
+          .filter((t) => t.length >= 4 && !ROLE_STOP_WORDS.has(t));
+        for (const tok of roleTokens) {
+          const idx = findWholePhraseIndex(scoringClause, tok);
+          if (idx >= 0 && (!localByRoleToken || idx < localByRoleToken.index)) {
+            localByRoleToken = { actor, token: tok, index: idx };
+          }
         }
       }
 
-      if (matchedRoleWord) {
-        const singular = matchedRoleWord.replace(/s$/, '');
-        const localRoleActor = localActors.find((a) => {
-          const roleNorm = normalizeForMatch(a.role);
-          const facName = normalizeForMatch(
-            world.factions.find((f) => f.id === a.factionId)?.name ?? ''
-          );
-          if (singular === 'leader') {
-            const fac = world.factions.find((f) => f.id === a.factionId);
-            return (
-              fac?.leaderId === a.id || roleNorm.includes('captain') || roleNorm.includes('chief')
-            );
-          }
-          return (
-            roleNorm.includes(singular) ||
-            (singular === 'guard' &&
-              (roleNorm.includes('enforcer') ||
-                roleNorm.includes('watch') ||
-                roleNorm.includes('warden') ||
-                roleNorm.includes('sentry'))) ||
-            (singular === 'medic' && roleNorm.includes('surgeon')) ||
-            (singular === 'engineer' &&
-              (roleNorm.includes('mechanic') ||
-                roleNorm.includes('rigmaster') ||
-                roleNorm.includes('splicer') ||
-                roleNorm.includes('tech'))) ||
-            facName.includes(singular)
-          );
-        });
-
-        if (localRoleActor) {
-          targetActorId = localRoleActor.id;
-          targetKind = 'ACTOR';
-        } else {
-          targetActorId = null;
-          missingTargetLabel = matchedRoleWord;
-        }
-      } else if (
-        localActors.length === 1 &&
-        /\b(?:him|her|them|target|foe|enemy|rival)\b/i.test(scoringClause)
-      ) {
-        targetActorId = localActors[0].id;
+      if (localByRoleToken) {
+        targetActorId = localByRoleToken.actor.id;
         targetKind = 'ACTOR';
+        matchedTargetSurface = localByRoleToken.token;
+      } else {
+        let matchedRoleWord: string | null = null;
+        let matchedRoleIndex = Infinity;
+        for (const roleWord of GENERIC_ROLE_WORDS) {
+          const idx = findWholePhraseIndex(scoringClause, roleWord);
+          if (idx >= 0 && idx < matchedRoleIndex) {
+            matchedRoleIndex = idx;
+            matchedRoleWord = roleWord;
+          }
+        }
+
+        if (matchedRoleWord) {
+          const singular = matchedRoleWord.replace(/s$/, '');
+          const localRoleActor = localActors.find((a) => {
+            const roleNorm = normalizeForMatch(a.role);
+            const facName = normalizeForMatch(
+              world.factions.find((f) => f.id === a.factionId)?.name ?? ''
+            );
+            if (singular === 'leader') {
+              const fac = world.factions.find((f) => f.id === a.factionId);
+              return (
+                fac?.leaderId === a.id || roleNorm.includes('captain') || roleNorm.includes('chief')
+              );
+            }
+            return (
+              roleNorm.includes(singular) ||
+              (singular === 'guard' &&
+                (roleNorm.includes('enforcer') ||
+                  roleNorm.includes('watch') ||
+                  roleNorm.includes('warden') ||
+                  roleNorm.includes('sentry'))) ||
+              (singular === 'medic' && roleNorm.includes('surgeon')) ||
+              (singular === 'engineer' &&
+                (roleNorm.includes('mechanic') ||
+                  roleNorm.includes('rigmaster') ||
+                  roleNorm.includes('splicer') ||
+                  roleNorm.includes('tech'))) ||
+              facName.includes(singular)
+            );
+          });
+
+          if (localRoleActor) {
+            targetActorId = localRoleActor.id;
+            targetKind = 'ACTOR';
+            matchedTargetSurface = matchedRoleWord;
+          } else {
+            targetActorId = null;
+            missingTargetLabel = matchedRoleWord;
+          }
+        } else if (localActors.length >= 1) {
+          const refMatch = PRESENT_PERSON_REF_REGEX.exec(scoringClause);
+          if (refMatch) {
+            const chosen = localActors.find((a) => a.status === 'FREE') ?? localActors[0];
+            targetActorId = chosen.id;
+            targetKind = 'ACTOR';
+            matchedTargetSurface = refMatch[1];
+          }
+        }
       }
     }
   }
@@ -565,6 +611,9 @@ export function parseAttemptFirewall(
     skeleton = replaceWholePhrase(skeleton, targetActorObj.name, '[TARGET]');
     for (const part of targetActorObj.name.split(/\s+/)) {
       if (part.length >= 3) skeleton = replaceWholePhrase(skeleton, part, '[TARGET]');
+    }
+    if (matchedTargetSurface) {
+      skeleton = replaceWholePhrase(skeleton, matchedTargetSurface, '[TARGET]');
     }
   }
   if (subjectActorObj) {

@@ -143,10 +143,12 @@ function deepCloneWorldForAction(world: SimWorld): SimWorld {
       grudges: { ...a.grudges },
       activePlan: [...a.activePlan],
       bribedByFactionIds: a.bribedByFactionIds ? [...a.bribedByFactionIds] : [],
+      profile: a.profile ? { ...a.profile } : undefined,
     })),
     assets: world.assets.map((as) => ({
       ...as,
       tags: [...as.tags],
+      trackerEffect: as.trackerEffect ? { ...as.trackerEffect } : undefined,
     })),
     clocks: world.clocks.map((c) => ({ ...c })),
     history: world.history.map((h) => ({
@@ -751,6 +753,26 @@ function compileCoreContract(
       ) {
         modifiers.push({ label: 'Matched Tool/Key', delta: 12 });
         affordanceChain.push(`${usedAsset.name} -> Bypass / Sabotage Catalyst`);
+      } else if (
+        usedAsset.kind === 'DISGUISE' &&
+        (stimulus === 'STEALTH_POSITION' ||
+          stimulus === 'OFFER_DEAL' ||
+          stimulus === 'DELIVER_CLAIM')
+      ) {
+        modifiers.push({ label: `Disguise Cover (${usedAsset.name})`, delta: 12 });
+        affordanceChain.push(`${usedAsset.name} -> Blends Past Local Scrutiny (+12%)`);
+      } else if (
+        usedAsset.kind === 'ARCANA' &&
+        (stimulus === 'MANIPULATE_ENV' || stimulus === 'INSPECT' || stimulus === 'STRIKE')
+      ) {
+        modifiers.push({ label: `Arcane Catalyst (${usedAsset.name})`, delta: 12 });
+        affordanceChain.push(`${usedAsset.name} -> Channeled Aether/Arcane Surge (+12%)`);
+      } else if (
+        usedAsset.kind === 'CONSUMABLE' &&
+        (stimulus === 'RECOVER_PREP' || stimulus === 'STEALTH_POSITION')
+      ) {
+        modifiers.push({ label: `Field Supply (${usedAsset.name})`, delta: 12 });
+        affordanceChain.push(`${usedAsset.name} -> Immediate Tactical Support (+12%)`);
       }
     }
 
@@ -1087,7 +1109,11 @@ export function executeContract(
       `No clear tactical action taken in ${currentNode.name} (flavor beat — zero world state, credit, or loot mutations).`
     );
     const beforeHistoryLen = working.history.length;
-    const worldAfterTick = advanceSimTicks(working, 1, 0, { preSimMode: false });
+    const worldAfterTick = advanceSimTicks(working, 1, 0, {
+      preSimMode: false,
+      cartridgeOverride: cartridge,
+      clockSpeed: cartridge.clockSpeed,
+    });
     const offscreenEvent =
       worldAfterTick.history.length > beforeHistoryLen
         ? worldAfterTick.history[worldAfterTick.history.length - 1]
@@ -1121,7 +1147,11 @@ export function executeContract(
       `A sharp commotion and cry of pain echoed from ${currentNode.name}.`
     );
     const beforeHistoryLen = working.history.length;
-    const worldAfterTick = advanceSimTicks(working, 1, 0, { preSimMode: false });
+    const worldAfterTick = advanceSimTicks(working, 1, 0, {
+      preSimMode: false,
+      cartridgeOverride: cartridge,
+      clockSpeed: cartridge.clockSpeed,
+    });
     const offscreenEvent =
       worldAfterTick.history.length > beforeHistoryLen
         ? worldAfterTick.history[worldAfterTick.history.length - 1]
@@ -1166,7 +1196,11 @@ export function executeContract(
       if (ticked) playerMutations.push(`Clock Escalation: ${ticked}.`);
     }
     const beforeHistoryLen = working.history.length;
-    const worldAfterTick = advanceSimTicks(working, 1, 0, { preSimMode: false });
+    const worldAfterTick = advanceSimTicks(working, 1, 0, {
+      preSimMode: false,
+      cartridgeOverride: cartridge,
+      clockSpeed: cartridge.clockSpeed,
+    });
     const offscreenEvent =
       worldAfterTick.history.length > beforeHistoryLen
         ? worldAfterTick.history[worldAfterTick.history.length - 1]
@@ -1554,7 +1588,11 @@ export function executeContract(
 
   // Advance 1 off-screen autonomous faction tick so the world immediately reacts
   const beforeHistoryLen = working.history.length;
-  const worldAfterTick = advanceSimTicks(working, 1, 0, { preSimMode: false });
+  const worldAfterTick = advanceSimTicks(working, 1, 0, {
+    preSimMode: false,
+    cartridgeOverride: cartridge,
+    clockSpeed: cartridge.clockSpeed,
+  });
   const offscreenEvent =
     worldAfterTick.history.length > beforeHistoryLen
       ? worldAfterTick.history[worldAfterTick.history.length - 1]

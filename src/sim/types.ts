@@ -59,6 +59,83 @@ export interface ActorDrives {
 
 export type ActorStatus = 'FREE' | 'CAPTIVE' | 'HIDING' | 'DEAD';
 
+export type EraPool =
+  | 'modern'
+  | 'fantasy'
+  | 'scifi'
+  | 'spy'
+  | 'war'
+  | 'steampunk'
+  | 'arcane'
+  | 'universal';
+
+export type WorldTrackerKind =
+  | 'VIAL'
+  | 'ALIGNMENT_SCALE'
+  | 'WANTED_STARS'
+  | 'HEAT_LIGHTBAR'
+  | 'CELL_BAR'
+  | 'DOSSIER_COVER'
+  | 'DOOMSDAY_CLOCK'
+  | 'PRESSURE_GAUGE'
+  | 'CASH_SPLIT';
+
+export interface WorldTrackerDef {
+  id: string;
+  label: string;
+  kind: WorldTrackerKind;
+  min: number;
+  max: number;
+  initial: number;
+  unit?: string;
+  lowLabel?: string;
+  highLabel?: string;
+  accent: string;
+  secondaryAccent?: string;
+}
+
+export interface NpcProfile {
+  temperament: string;
+  demeanor: string;
+  sensoryTell: string;
+  vulnerability: string;
+  epithet: string | null;
+}
+
+export type ArchetypeId =
+  | 'phantom'
+  | 'enforcer'
+  | 'broker'
+  | 'specialist'
+  | 'wildcard'
+  | 'custom';
+
+export interface ArchetypeSkin {
+  title: string;
+  subtitle: string;
+  starterItemId: string;
+}
+
+export interface MadLibBackstory {
+  originId: string;
+  catalystId: string;
+  ambitionId: string;
+  burdenId: string;
+  summary: string;
+}
+
+export interface CustomWorldConfig {
+  baseBlueprintId: string;
+  customTitle: string;
+  enabledEraPools: EraPool[];
+  scopeMode: ScopeMode;
+  clockSpeed: 'SLOW' | 'NORMAL' | 'FAST';
+  permadeathLegacy: boolean;
+  renamedFactions?: Record<string, string>;
+  renamedNodes?: Record<string, string>;
+  pinnedNpcs?: Array<{ name: string; role: string; factionIndex: number }>;
+}
+
 export interface SimActor {
   id: string;
   name: string;
@@ -77,6 +154,7 @@ export interface SimActor {
   activePlan: string[];
   bribedByFactionIds?: string[];
   looted?: boolean;
+  profile?: NpcProfile;
 }
 
 export type AssetKind =
@@ -86,7 +164,23 @@ export type AssetKind =
   | 'DEED'
   | 'COMMODITY'
   | 'INTEL'
-  | 'VEHICLE';
+  | 'VEHICLE'
+  | 'DISGUISE'
+  | 'CONSUMABLE'
+  | 'ARCANA';
+
+export interface ItemDef {
+  id: string;
+  name: string;
+  kind: SimAsset['kind'] | 'DISGUISE' | 'CONSUMABLE' | 'ARCANA';
+  eraPools: EraPool[];
+  worldAffinity: string[];
+  legality: 'LEGAL' | 'RESTRICTED' | 'CONTRABAND';
+  value: number;
+  tags: AffordanceTag[];
+  interactionNote: string;
+  trackerEffect?: { trackerId: string; delta: number };
+}
 
 export interface SimAsset {
   id: string;
@@ -99,6 +193,10 @@ export interface SimAsset {
   originEventId: string | null;
   subjectActorId?: string | null;
   lastStolenTick?: number | null;
+  itemDefId?: string;
+  legality?: ItemDef['legality'];
+  interactionNote?: string;
+  trackerEffect?: { trackerId: string; delta: number };
 }
 
 export interface SimClock {
@@ -214,10 +312,21 @@ export interface WorldCartridge {
   assetTemplates: AssetTemplate[];
   clockTemplates: ClockTemplate[];
   affordanceRules: AffordanceRule[];
+  // V4 Living World Blueprint extensions (optional for legacy compatibility)
+  genreTheme?: string;
+  currencySymbol?: string;
+  eraPools?: EraPool[];
+  trackers?: WorldTrackerDef[];
+  archetypeSkins?: Record<Exclude<ArchetypeId, 'custom'>, ArchetypeSkin>;
+  pinnedNpcs?: Array<{ name: string; role: string; factionIndex: number }>;
+  clockSpeed?: 'SLOW' | 'NORMAL' | 'FAST';
+  permadeathLegacy?: boolean;
 }
 
 export interface AdvanceSimOptions {
   preSimMode?: boolean;
+  cartridgeOverride?: WorldCartridge;
+  clockSpeed?: 'SLOW' | 'NORMAL' | 'FAST';
 }
 
 export interface SimWorld {

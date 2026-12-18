@@ -1,4 +1,31 @@
 import type { WorldCartridge } from './types';
+import {
+  compileCustomWorldBlueprint,
+  FANTASY_DUNGEON_BLUEPRINT,
+  getCompiledCustomBlueprint,
+  GTA_SANDBOX_BLUEPRINT,
+  MODERN_CRIME_BLUEPRINT,
+  OPEN_SCIFI_BLUEPRINT,
+  SPY_THRILLER_BLUEPRINT,
+  STEAMPUNK_MAGIC_BLUEPRINT,
+  V4_BLUEPRINT_MAP,
+  V4_WORLD_BLUEPRINTS,
+  WAR_COUNTDOWN_BLUEPRINT,
+} from './worldBlueprints';
+
+export {
+  compileCustomWorldBlueprint,
+  FANTASY_DUNGEON_BLUEPRINT,
+  getCompiledCustomBlueprint,
+  GTA_SANDBOX_BLUEPRINT,
+  MODERN_CRIME_BLUEPRINT,
+  OPEN_SCIFI_BLUEPRINT,
+  SPY_THRILLER_BLUEPRINT,
+  STEAMPUNK_MAGIC_BLUEPRINT,
+  V4_BLUEPRINT_MAP,
+  V4_WORLD_BLUEPRINTS,
+  WAR_COUNTDOWN_BLUEPRINT,
+};
 
 /**
  * Cartridge 1: IRON MERIDIAN (Pressure Cooker · Hijacked Freighter / Space Pirates)
@@ -8,6 +35,9 @@ export const IRON_MERIDIAN_CARTRIDGE: WorldCartridge = {
   id: 'iron_meridian',
   title: 'Iron Meridian: Hijacked Freighter',
   tagline: 'Pressure Cooker · Boarding Crisis, Oxygen Clocks & Pirate Mutiny',
+  genreTheme: 'hard-scifi',
+  currencySymbol: '¢',
+  eraPools: ['scifi', 'universal'],
   scopeMode: 'PRESSURE_COOKER',
   startingTier: 'STREET',
   tickUnitLabel: 'Minute',
@@ -341,6 +371,9 @@ export const CROWN_OF_ASHES_CARTRIDGE: WorldCartridge = {
   id: 'crown_of_ashes',
   title: 'Crown of Ashes: Street Rat to King-Slayer',
   tagline: 'Chronicle · Syndicate Wars, Corrupt Courts & Multi-Month Ascension',
+  genreTheme: 'dark-fantasy',
+  currencySymbol: 'gp',
+  eraPools: ['fantasy', 'universal'],
   scopeMode: 'CHRONICLE',
   startingTier: 'STREET',
   tickUnitLabel: 'Week',
@@ -716,15 +749,21 @@ export const CROWN_OF_ASHES_CARTRIDGE: WorldCartridge = {
 };
 
 export const WORLD_CARTRIDGES: Record<string, WorldCartridge> = {
+  ...V4_BLUEPRINT_MAP,
   [IRON_MERIDIAN_CARTRIDGE.id]: IRON_MERIDIAN_CARTRIDGE,
   [CROWN_OF_ASHES_CARTRIDGE.id]: CROWN_OF_ASHES_CARTRIDGE,
 };
 
 export const WORLD_CARTRIDGE_LIST: WorldCartridge[] = [
+  ...V4_WORLD_BLUEPRINTS,
   IRON_MERIDIAN_CARTRIDGE,
   CROWN_OF_ASHES_CARTRIDGE,
 ];
 
 export function getWorldCartridge(cartridgeId: string): WorldCartridge {
-  return WORLD_CARTRIDGES[cartridgeId] ?? IRON_MERIDIAN_CARTRIDGE;
+  return (
+    getCompiledCustomBlueprint(cartridgeId) ??
+    WORLD_CARTRIDGES[cartridgeId] ??
+    IRON_MERIDIAN_CARTRIDGE
+  );
 }

@@ -1,5 +1,14 @@
 import { getWorldCartridge } from './cartridges';
+import {
+  ALL_ARCHETYPE_PERKS,
+  applyBackstoryToCampaign,
+  BASE_ARCHETYPES,
+  buildStarterItemForArchetype,
+  STARTING_FLAWS,
+  type BaseArchetypeId,
+} from './archetypes';
 import { advanceSimTicks, generateWorld } from './historySim';
+import { getItemDefById, instantiateItemAsset } from './itemRegistry';
 import {
   compilePlayerAction,
   compilePlayerActionAsync,
@@ -11,14 +20,19 @@ import {
 } from './actionCompiler';
 import { extractBrainFeatures, recordBrainFeedback } from './stimulusBrain';
 import type {
+  ArchetypeId,
+  CustomWorldConfig,
   HistoryEvent,
+  MadLibBackstory,
   ScaleTier,
   SimActor,
   SimAsset,
   SimNode,
   SimWorld,
   StimulusType,
+  WorldCartridge,
 } from './types';
+import { compileCustomWorldBlueprint } from './worldBlueprints';
 
 export type V3Archetype = 'Infiltrator' | 'Bruiser' | 'Fixer' | 'Saboteur';
 
@@ -100,6 +114,15 @@ export interface V3CampaignState {
   log: V3TurnEntry[];
   deadLineage: DeadLineageRecord[];
   updatedAt: number;
+  // V4 additive fields (100% backward-compatible with v3 saves)
+  worldTrackers?: Record<string, number>;
+  dirtyCredits?: number;
+  alias?: string;
+  archetypeId?: ArchetypeId;
+  backstory?: MadLibBackstory;
+  customPerks?: string[];
+  flawId?: string;
+  customWorldConfig?: CustomWorldConfig;
 }
 
 export type CrewDispatchAction = 'SCOUT_ADJACENT' | 'STEAL_ASSET' | 'FORTIFY_NODE';
@@ -117,6 +140,14 @@ export interface CreateV3CampaignParams {
   archetype: V3Archetype;
   seed?: string;
   preSimTicks?: number;
+  // V4 optional creation extensions
+  archetypeId?: ArchetypeId;
+  customSkills?: V3Skills;
+  customPerks?: string[];
+  flawId?: string;
+  alias?: string;
+  backstory?: MadLibBackstory;
+  customWorldConfig?: CustomWorldConfig;
 }
 
 export const V3_ARCHETYPES: Record<
@@ -270,8 +301,276 @@ function createStartingInventory(
   }
 }
 
+function initializeWorldTrackers(
+  cartridge: WorldCartridge
+): Record<string, number> | undefined {
+  if (!cartridge.trackers || cartridge.trackers.length === 0) return undefined;
+  const trackers: Record<string, number> = {};
+  for (const def of cartridge.trackers) {
+    trackers[def.id] = clamp(def.initial, def.min, def.max);
+  }
+  return trackers;
+}
+
+function resolveBlueprintForCampaign(
+  worldCartridgeId: string,
+  customWorldConfig?: CustomWorldConfig
+): WorldCartridge {
+  if (customWorldConfig) {
+    return compileCustomWorldBlueprint(customWorldConfig);
+  }
+  return getWorldCartridge(worldCartridgeId);
+}
+
+function deriveDelveDepthFromZone(zone: string): number {
+  const z = zone.toLowerCase();
+  if (/tier\s*4|abyss|vault|sanctum|crown\s*crest|core/i.test(z)) return 4;
+  if (/tier\s*3|crypt|deep|under|lower\s*catacomb/i.test(z)) return 3;
+  if (/tier\s*2|mid|hall|tunnel|warren/i.test(z)) return 2;
+  return 1;
+}
+
+function applyDynamicWorldTrackers(params: {
+  cartridge: WorldCartridge;
+  currentTrackers?: Record<string, number>;
+  currentDirtyCredits?: number;
+  contract: PreRollContract;
+  succeeded: boolean;
+  hasComplication: boolean;
+  activeNode: SimNode;
+  usedAsset: SimAsset | null;
+  lootedCredits: number;
+  mutations: string[];
+}): {
+  worldTrackers?: Record<string, number>;
+  dirtyCredits?: number;
+  launderedCleanCredits: number;
+} {
+  const {
+    cartridge,
+    currentTrackers,
+    currentDirtyCredits,
+    contract,
+    succeeded,
+    hasComplication,
+    activeNode,
+    usedAsset,
+    lootedCredits,
+    mutations,
+  } = params;
+
+  const trackerDefs = cartridge.trackers;
+  if (!trackerDefs || trackerDefs.length === 0) {
+    return {
+      worldTrackers: currentTrackers ? { ...currentTrackers } : undefined,
+      dirtyCredits: currentDirtyCredits,
+      launderedCleanCredits: 0,
+    };
+  }
+
+  const nextTrackers: Record<string, number> = {};
+  for (const def of trackerDefs) {
+    nextTrackers[def.id] = clamp(
+      currentTrackers?.[def.id] ?? def.initial,
+      def.min,
+      def.max
+    );
+  }
+
+  let nextDirtyCredits = currentDirtyCredits ?? nextTrackers.dirty_cash ?? 0;
+  let launderedCleanCredits = 0;
+
+  const adjustTracker = (id: string, delta: number, note?: string): void => {
+    const def = trackerDefs.find((d) => d.id === id);
+    if (!def || delta === 0) return;
+    const prev = nextTrackers[id] ?? def.initial;
+    const updated = clamp(prev + delta, def.min, def.max);
+    nextTrackers[id] = updated;
+    if (note && updated !== prev) {
+      const sign = delta > 0 ? '+' : '';
+      mutations.push(`${def.label} ${sign}${updated - prev} (${updated}${def.unit ? ` ${def.unit}` : ''}) — ${note}`);
+    }
+  };
+
+  const setTracker = (id: string, value: number, note?: string): void => {
+    const def = trackerDefs.find((d) => d.id === id);
+    if (!def) return;
+    const prev = nextTrackers[id] ?? def.initial;
+    const updated = clamp(value, def.min, def.max);
+    nextTrackers[id] = updated;
+    if (note && updated !== prev) {
+      mutations.push(`${def.label} -> ${updated} (${note})`);
+    }
+  };
+
+  const stim = contract.stimulus;
+  const skipWorldImpact =
+    contract.feasibility === 'AMBIGUOUS_INTENT' ||
+    contract.feasibility === 'SELF_TARGETED';
+
+  if (!skipWorldImpact) {
+    // 1. MODERN CRIME: dirty_cash + police_heat
+    if ('police_heat' in nextTrackers) {
+      if (stim === 'STRIKE') {
+        adjustTracker('police_heat', succeeded ? 14 : 18, 'gunfire/assault flagged by precinct dispatch');
+      } else if (stim === 'MANIPULATE_ENV') {
+        adjustTracker('police_heat', 12, 'sabotage alarm tripped taskforce sensors');
+      } else if (stim === 'COERCE' && hasComplication) {
+        adjustTracker('police_heat', 8, 'botched shakedown drew police attention');
+      } else if ((stim === 'STEALTH_POSITION' || stim === 'INSPECT') && succeeded) {
+        adjustTracker('police_heat', -4, 'kept low profile off patrol radar');
+      }
+    }
+    if ('dirty_cash' in nextTrackers) {
+      const isLaunderNode =
+        activeNode.tags.includes('black_market') ||
+        activeNode.tags.includes('supply_hub') ||
+        activeNode.tags.includes('corruptible');
+      if (
+        succeeded &&
+        isLaunderNode &&
+        (stim === 'OFFER_DEAL' || stim === 'TRANSFER_ITEM') &&
+        nextDirtyCredits > 0
+      ) {
+        const washed = Math.min(100, nextDirtyCredits);
+        nextDirtyCredits -= washed;
+        launderedCleanCredits += washed;
+        adjustTracker('dirty_cash', -washed, `laundered $${washed} into clean funds via ${activeNode.name}`);
+      } else if (
+        succeeded &&
+        (stim === 'STRIKE' || stim === 'COERCE' || stim === 'TRANSFER_ITEM') &&
+        lootedCredits > 0
+      ) {
+        const illegalSkim = Math.round(lootedCredits * 0.6);
+        nextDirtyCredits += illegalSkim;
+        adjustTracker('dirty_cash', illegalSkim, 'unwashed street take added to dirty cash');
+      }
+    }
+
+    // 2. GTA SANDBOX: alignment (-100..+100) + wanted_stars (0..5)
+    if ('alignment' in nextTrackers) {
+      if (stim === 'STRIKE' && contract.feasibility !== 'NO_TARGET_PRESENT') {
+        adjustTracker('alignment', -14, 'violent street escalation');
+      } else if (stim === 'COERCE' || stim === 'MANIPULATE_ENV') {
+        adjustTracker('alignment', -10, 'outlaw racketeering');
+      } else if ((stim === 'INSPECT' || stim === 'DELIVER_CLAIM') && succeeded) {
+        adjustTracker('alignment', 10, 'exposed syndicate rot');
+      } else if (stim === 'OFFER_DEAL' && succeeded) {
+        adjustTracker('alignment', 6, 'brokered civic truce');
+      }
+    }
+    if ('wanted_stars' in nextTrackers) {
+      if (stim === 'STRIKE' || (stim === 'MANIPULATE_ENV' && hasComplication)) {
+        adjustTracker('wanted_stars', 1, 'citywide APB escalated');
+      } else if (
+        (stim === 'STEALTH_POSITION' || stim === 'RECOVER_PREP') &&
+        succeeded &&
+        !hasComplication
+      ) {
+        adjustTracker('wanted_stars', -1, 'shook patrol pursuit');
+      }
+    }
+
+    // 3. FANTASY DUNGEON: torch_essence + delve_depth
+    if ('torch_essence' in nextTrackers) {
+      if (stim === 'RECOVER_PREP' && succeeded) {
+        adjustTracker('torch_essence', 14, 'rekindled oil lantern & wards');
+      } else if (stim === 'TRAVERSE' || stim === 'INSPECT' || stim === 'MANIPULATE_ENV') {
+        adjustTracker('torch_essence', hasComplication ? -10 : -6, 'torchlight burned down in the dark');
+      } else {
+        adjustTracker('torch_essence', -4, 'flame guttered');
+      }
+    }
+    if ('delve_depth' in nextTrackers && stim === 'TRAVERSE') {
+      const zoneDepth = deriveDelveDepthFromZone(activeNode.zone);
+      setTracker('delve_depth', zoneDepth, `entered ${activeNode.zone}`);
+    }
+
+    // 4. OPEN SCI-FI: ship_fuel + hull_integrity
+    if ('ship_fuel' in nextTrackers) {
+      if (stim === 'TRAVERSE') {
+        adjustTracker('ship_fuel', -8, 'thruster burn consumed reaction mass');
+      } else if (
+        stim === 'RECOVER_PREP' &&
+        succeeded &&
+        activeNode.tags.includes('supply_hub')
+      ) {
+        adjustTracker('ship_fuel', 18, 'siphoned fresh fuel cells from depot');
+      }
+    }
+    if ('hull_integrity' in nextTrackers) {
+      if ((stim === 'STRIKE' || stim === 'MANIPULATE_ENV') && hasComplication) {
+        adjustTracker('hull_integrity', -12, 'stray impacts stressed bulkhead plates');
+      } else if (stim === 'RECOVER_PREP' && succeeded) {
+        adjustTracker('hull_integrity', 10, 'patched micro-fractures and pressure seals');
+      }
+    }
+
+    // 5. SPY THRILLER: cover_integrity + silent_rating
+    if ('cover_integrity' in nextTrackers) {
+      if (stim === 'STRIKE') {
+        adjustTracker('cover_integrity', -24, 'open violence burned diplomatic cover');
+      } else if (hasComplication && stim !== 'RECOVER_PREP') {
+        adjustTracker('cover_integrity', -12, 'counter-intel flagged suspicious movement');
+      } else if ((stim === 'STEALTH_POSITION' || stim === 'OFFER_DEAL') && succeeded) {
+        adjustTracker('cover_integrity', 4, 'reinforced cover identity');
+      }
+    }
+    if ('silent_rating' in nextTrackers) {
+      if (stim === 'STRIKE' || stim === 'MANIPULATE_ENV') {
+        adjustTracker('silent_rating', -18, 'loud signature logged by surveillance');
+      } else if (hasComplication) {
+        adjustTracker('silent_rating', -8, 'noisy slip drew agency watchers');
+      }
+    }
+
+    // 6. WAR COUNTDOWN: doomsday_clock + frontline_hold
+    if ('doomsday_clock' in nextTrackers) {
+      adjustTracker('doomsday_clock', 1, 'another day lost before total siege');
+    }
+    if ('frontline_hold' in nextTrackers) {
+      if (succeeded && (stim === 'STRIKE' || stim === 'MANIPULATE_ENV')) {
+        adjustTracker('frontline_hold', 10, 'disrupted enemy siege offensive');
+      } else if (!succeeded && (stim === 'STRIKE' || stim === 'MANIPULATE_ENV')) {
+        adjustTracker('frontline_hold', -8, 'enemy vanguard pressed the breach');
+      }
+    }
+
+    // 7. STEAMPUNK MAGIC: arcane_essence + aether_instability
+    if ('arcane_essence' in nextTrackers) {
+      if (stim === 'MANIPULATE_ENV' || stim === 'TRANSFER_ITEM') {
+        adjustTracker('arcane_essence', -10, 'channeled pressure through brass coils');
+      } else if (stim === 'RECOVER_PREP' && succeeded) {
+        adjustTracker('arcane_essence', 12, 'condensed fresh aether reserves');
+      }
+    }
+    if ('aether_instability' in nextTrackers) {
+      if (stim === 'MANIPULATE_ENV' || (hasComplication && stim === 'STRIKE')) {
+        adjustTracker('aether_instability', 10, 'wild aether resonance surged');
+      } else if (stim === 'RECOVER_PREP' && succeeded) {
+        adjustTracker('aether_instability', -12, 'vented unstable resonance safely');
+      }
+    }
+
+    // Item-specific trackerEffect synergy on success
+    if (succeeded && usedAsset?.trackerEffect) {
+      adjustTracker(
+        usedAsset.trackerEffect.trackerId,
+        usedAsset.trackerEffect.delta,
+        `triggered by ${usedAsset.name}`
+      );
+    }
+  }
+
+  return {
+    worldTrackers: nextTrackers,
+    dirtyCredits: 'dirty_cash' in nextTrackers ? nextDirtyCredits : currentDirtyCredits,
+    launderedCleanCredits,
+  };
+}
+
 /**
- * Generates a fresh playable v3 campaign backed by a 50-tick pre-simulated SimWorld.
+ * Generates a fresh playable v3/v4 campaign backed by a 50-tick pre-simulated SimWorld.
  */
 export function createV3Campaign(params: CreateV3CampaignParams): V3CampaignState {
   const seed =
@@ -279,12 +578,130 @@ export function createV3Campaign(params: CreateV3CampaignParams): V3CampaignStat
       ? params.seed.trim()
       : `${params.cartridgeId.slice(0, 6)}-${Math.floor(1000 + Math.random() * 9000)}`;
   const preSimTicks = params.preSimTicks ?? 50;
-  const world = generateWorld(params.cartridgeId, seed, preSimTicks);
-  const cartridge = getWorldCartridge(world.cartridgeId);
+  const world = generateWorld(
+    params.cartridgeId,
+    seed,
+    preSimTicks,
+    params.customWorldConfig
+  );
+  const cartridge = resolveBlueprintForCampaign(
+    world.cartridgeId,
+    params.customWorldConfig
+  );
   const startNode = chooseStartingNode(world);
   const preset = V3_ARCHETYPES[params.archetype];
   const cleanName = params.playerName.trim() || 'Vex Calder';
   const knownRumorIds = pickInitialKnownRumors(world, startNode.id);
+  const now = Date.now();
+
+  let skills: V3Skills = { ...preset.skills };
+  let startingCredits = preset.startingCredits;
+  let maxVitality = 100;
+  const reputation = createInitialReputation(world);
+  let inventory: SimAsset[] = createStartingInventory(
+    params.archetype,
+    startNode.id,
+    `${now}`
+  );
+
+  // V4 Genre-Fluid Archetype / Custom Mix-and-Match + Flaw support (opt-in via params.archetypeId)
+  if (params.archetypeId) {
+    if (params.archetypeId === 'custom') {
+      skills = params.customSkills
+        ? { ...params.customSkills }
+        : { ...BASE_ARCHETYPES.wildcard.baseSkills };
+      startingCredits = 105;
+      const chosenPerkIds = (params.customPerks ?? []).slice(0, 2);
+      for (const perkId of chosenPerkIds) {
+        const perk = ALL_ARCHETYPE_PERKS.find((p) => p.id === perkId);
+        if (!perk) continue;
+        if (perk.skillBonus) {
+          for (const [k, delta] of Object.entries(perk.skillBonus) as Array<
+            [keyof V3Skills, number]
+          >) {
+            skills[k] = clamp(skills[k] + delta, 15, 90);
+          }
+        }
+        if (perk.creditBonus) startingCredits += perk.creditBonus;
+      }
+    } else {
+      const baseDef = BASE_ARCHETYPES[params.archetypeId as BaseArchetypeId];
+      skills = { ...baseDef.baseSkills };
+      startingCredits = baseDef.startingCredits;
+      for (const perk of [baseDef.primaryPerk, baseDef.secondaryEdge]) {
+        if (perk.skillBonus) {
+          for (const [k, delta] of Object.entries(perk.skillBonus) as Array<
+            [keyof V3Skills, number]
+          >) {
+            skills[k] = clamp(skills[k] + delta, 15, 90);
+          }
+        }
+        if (perk.creditBonus) startingCredits += perk.creditBonus;
+      }
+    }
+    inventory = [
+      buildStarterItemForArchetype(
+        params.archetypeId,
+        cartridge,
+        startNode.id,
+        `${now}`
+      ),
+    ];
+  }
+
+  // Optional Starting Flaw trade-off
+  const flawNotes: string[] = [];
+  if (params.flawId) {
+    const flaw = STARTING_FLAWS.find((f) => f.id === params.flawId);
+    if (flaw) {
+      if (flaw.startingVitalityDelta) {
+        maxVitality = clamp(maxVitality + flaw.startingVitalityDelta, 60, 120);
+      }
+      if (flaw.startingCreditDelta) {
+        startingCredits = Math.max(0, startingCredits + flaw.startingCreditDelta);
+      }
+      if (flaw.startingRepDelta && world.factions.length > 0) {
+        if (flaw.id === 'flaw_notorious_face') {
+          for (const fac of world.factions) {
+            reputation[fac.id] = clamp(
+              (reputation[fac.id] ?? 0) + flaw.startingRepDelta,
+              -100,
+              100
+            );
+          }
+        } else {
+          const topFac = world.factions[0];
+          reputation[topFac.id] = clamp(
+            (reputation[topFac.id] ?? 0) + flaw.startingRepDelta,
+            -100,
+            100
+          );
+        }
+      }
+      if (flaw.bonusSkillDelta) {
+        for (const [k, delta] of Object.entries(flaw.bonusSkillDelta) as Array<
+          [keyof V3Skills, number]
+        >) {
+          skills[k] = clamp(skills[k] + delta, 15, 90);
+        }
+      }
+      if (flaw.bonusItemId) {
+        const bonusDef = getItemDefById(flaw.bonusItemId);
+        if (bonusDef && !inventory.some((a) => a.itemDefId === bonusDef.id)) {
+          inventory.push(
+            instantiateItemAsset(bonusDef, startNode.id, 'player', `flaw_${now}`)
+          );
+        }
+      }
+      flawNotes.push(`Flaw (${flaw.name}): ${flaw.penaltySummary} | ${flaw.rewardSummary}`);
+    }
+  }
+
+  const worldTrackers = initializeWorldTrackers(cartridge);
+  const dirtyCredits =
+    worldTrackers && 'dirty_cash' in worldTrackers
+      ? worldTrackers.dirty_cash
+      : undefined;
 
   const localActors = world.actors.filter(
     (a) => a.alive && a.status !== 'DEAD' && a.locationId === startNode.id
@@ -296,6 +713,7 @@ export function createV3Campaign(params: CreateV3CampaignParams): V3CampaignStat
   const openingMutations: string[] = [
     `${world.tick} ${tickUnitPlural} of faction maneuvering have reshaped ${cartridge.title}.`,
     `You step into ${startNode.name} (${startNode.zone}). ${startNode.description}`,
+    ...flawNotes,
   ];
   if (localActors.length > 0) {
     openingMutations.push(
@@ -307,8 +725,7 @@ export function createV3Campaign(params: CreateV3CampaignParams): V3CampaignStat
     if (rum) openingMutations.push(`Word on the floor: "${rum.text}"`);
   }
 
-  const now = Date.now();
-  return {
+  let state: V3CampaignState = {
     version: 3,
     slotId: params.slotId,
     world,
@@ -316,18 +733,18 @@ export function createV3Campaign(params: CreateV3CampaignParams): V3CampaignStat
     player: {
       name: cleanName,
       archetype: params.archetype,
-      vitality: 100,
-      maxVitality: 100,
-      credits: preset.startingCredits,
+      vitality: maxVitality,
+      maxVitality,
+      credits: startingCredits,
       tier: 'STREET',
-      skills: { ...preset.skills },
+      skills,
       currentNodeId: startNode.id,
-      inventory: createStartingInventory(params.archetype, startNode.id, `${now}`),
+      inventory,
       knownRumorIds,
       activeSetup: null,
       crewActorIds: [],
       ownedNodeIds: [],
-      reputation: createInitialReputation(world),
+      reputation,
       flippedLeaderIds: [],
       lastCrewDispatchTurn: -1,
     },
@@ -348,7 +765,20 @@ export function createV3Campaign(params: CreateV3CampaignParams): V3CampaignStat
     ],
     deadLineage: [],
     updatedAt: now,
+    ...(worldTrackers ? { worldTrackers } : {}),
+    ...(dirtyCredits !== undefined ? { dirtyCredits } : {}),
+    ...(params.alias ? { alias: params.alias.trim() } : {}),
+    ...(params.archetypeId ? { archetypeId: params.archetypeId } : {}),
+    ...(params.customPerks ? { customPerks: [...params.customPerks] } : {}),
+    ...(params.flawId ? { flawId: params.flawId } : {}),
+    ...(params.customWorldConfig ? { customWorldConfig: params.customWorldConfig } : {}),
   };
+
+  if (params.backstory) {
+    state = applyBackstoryToCampaign(state, params.backstory);
+  }
+
+  return state;
 }
 
 /**
@@ -609,7 +1039,15 @@ function triggerPermadeathLegacy(
   // 4. Run 15-tick Legacy Time-Skip!
   const beforeLen = world.history.length;
   const yearsSkip = world.scopeMode === 'CHRONICLE' ? 5 : 0;
-  const postSkipWorld = advanceSimTicks(world, 15, yearsSkip, { preSimMode: false });
+  const cartridge = resolveBlueprintForCampaign(
+    world.cartridgeId,
+    campaign.customWorldConfig
+  );
+  const postSkipWorld = advanceSimTicks(world, 15, yearsSkip, {
+    preSimMode: false,
+    cartridgeOverride: cartridge,
+    clockSpeed: cartridge.clockSpeed,
+  });
   const skipEvents = postSkipWorld.history.slice(beforeLen);
   const timeSkipHighlights = skipEvents.slice(-5).map((e) => e.summary);
 
@@ -954,6 +1392,33 @@ export function resolveV3Turn(
     });
   }
 
+  // V4 Dynamic World Trackers mutation (dirty_cash/police_heat, torch/depth, fuel/hull, etc.)
+  const campaignBlueprint = resolveBlueprintForCampaign(
+    nextWorld.cartridgeId,
+    campaign.customWorldConfig
+  );
+  const usedAsset = contract.usedAssetId
+    ? [...campaign.player.inventory, ...campaign.world.assets].find(
+        (a) => a.id === contract.usedAssetId
+      ) ?? null
+    : null;
+  const trackerUpdate = applyDynamicWorldTrackers({
+    cartridge: campaignBlueprint,
+    currentTrackers: campaign.worldTrackers,
+    currentDirtyCredits: campaign.dirtyCredits,
+    contract,
+    succeeded: exec.succeeded,
+    hasComplication:
+      exec.tier === 'MIXED' || exec.tier === 'MISS' || exec.tier === 'CRITICAL_FAIL',
+    activeNode,
+    usedAsset,
+    lootedCredits: exec.lootedCredits ?? 0,
+    mutations,
+  });
+  if (trackerUpdate.launderedCleanCredits > 0) {
+    creditsDelta += trackerUpdate.launderedCleanCredits;
+  }
+
   nextPlayer.credits = Math.max(0, nextPlayer.credits + creditsDelta);
   nextPlayer.vitality = clamp(nextPlayer.vitality + vitalityDelta, 0, nextPlayer.maxVitality);
 
@@ -963,6 +1428,8 @@ export function resolveV3Turn(
     world: nextWorld,
     player: nextPlayer,
     turn: nextTurn,
+    ...(trackerUpdate.worldTrackers ? { worldTrackers: trackerUpdate.worldTrackers } : {}),
+    ...(trackerUpdate.dirtyCredits !== undefined ? { dirtyCredits: trackerUpdate.dirtyCredits } : {}),
   };
   const promotedTier = evaluateZoomTier(preDeathState);
   if (promotedTier !== nextPlayer.tier) {
@@ -1025,8 +1492,12 @@ export function resolveV3Turn(
     log: [...campaign.log, entry].slice(-80),
     deadLineage: nextDeadLineage,
     updatedAt: now,
+    ...(trackerUpdate.worldTrackers ? { worldTrackers: trackerUpdate.worldTrackers } : {}),
+    ...(trackerUpdate.dirtyCredits !== undefined ? { dirtyCredits: trackerUpdate.dirtyCredits } : {}),
   };
 }
+
+export const executeV3Turn = resolveV3Turn;
 
 /**
  * 1-tap pickup of an unowned floor asset (including a dead predecessor's Legacy Stash).
@@ -1138,6 +1609,7 @@ export function runCrewDispatch(
       secrets: [...(a.secrets ?? [])],
       grudges: { ...a.grudges },
       activePlan: [...a.activePlan],
+      profile: a.profile ? { ...a.profile } : undefined,
     })),
     assets: campaign.world.assets.map((as) => ({ ...as, tags: [...as.tags] })),
     clocks: campaign.world.clocks.map((c) => ({ ...c })),
@@ -1295,6 +1767,7 @@ export function runEmpireDecree(
       secrets: [...(a.secrets ?? [])],
       grudges: { ...a.grudges },
       activePlan: [...a.activePlan],
+      profile: a.profile ? { ...a.profile } : undefined,
     })),
     assets: campaign.world.assets.map((as) => ({ ...as, tags: [...as.tags] })),
     clocks: campaign.world.clocks.map((c) => ({ ...c })),
@@ -1409,15 +1882,35 @@ export function runEmpireDecree(
 export function spawnLegacySuccessor(
   deadCampaign: V3CampaignState,
   successorName: string,
-  archetype: V3Archetype
+  archetype: V3Archetype,
+  options?: {
+    archetypeId?: ArchetypeId;
+    alias?: string;
+    customSkills?: V3Skills;
+  }
 ): V3CampaignState {
   const world = deadCampaign.world;
+  const cartridge = resolveBlueprintForCampaign(
+    world.cartridgeId,
+    deadCampaign.customWorldConfig
+  );
   const startNode = chooseStartingNode(world);
   const preset = V3_ARCHETYPES[archetype];
   const cleanName = successorName.trim() || 'Kaelen Rook';
   const lastDead = deadCampaign.deadLineage[deadCampaign.deadLineage.length - 1];
   const knownRumorIds = pickInitialKnownRumors(world, startNode.id);
   const now = Date.now();
+  const nextTrackers = initializeWorldTrackers(cartridge);
+
+  const skills: V3Skills = options?.customSkills
+    ? { ...options.customSkills }
+    : options?.archetypeId && options.archetypeId !== 'custom'
+      ? { ...BASE_ARCHETYPES[options.archetypeId as BaseArchetypeId].baseSkills }
+      : { ...preset.skills };
+
+  const starterInventory = options?.archetypeId
+    ? [buildStarterItemForArchetype(options.archetypeId, cartridge, startNode.id, `${now}`)]
+    : createStartingInventory(archetype, startNode.id, `${now}`);
 
   const introMutations: string[] = [
     `${cleanName} (${archetype}) enters ${startNode.name} at tick ${world.tick}.`,
@@ -1431,6 +1924,12 @@ export function spawnLegacySuccessor(
   return {
     ...deadCampaign,
     status: 'ALIVE',
+    ...(nextTrackers ? { worldTrackers: nextTrackers } : {}),
+    ...(nextTrackers && 'dirty_cash' in nextTrackers
+      ? { dirtyCredits: nextTrackers.dirty_cash }
+      : {}),
+    ...(options?.archetypeId ? { archetypeId: options.archetypeId } : {}),
+    ...(options?.alias ? { alias: options.alias.trim() } : {}),
     player: {
       name: cleanName,
       archetype,
@@ -1438,9 +1937,9 @@ export function spawnLegacySuccessor(
       maxVitality: 100,
       credits: preset.startingCredits,
       tier: 'STREET',
-      skills: { ...preset.skills },
+      skills,
       currentNodeId: startNode.id,
-      inventory: createStartingInventory(archetype, startNode.id, `${now}`),
+      inventory: starterInventory,
       knownRumorIds,
       activeSetup: null,
       crewActorIds: [],

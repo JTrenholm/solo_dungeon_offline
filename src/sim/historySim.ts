@@ -1,8 +1,11 @@
 import { getWorldCartridge } from './cartridges';
+import { getItemsForWorld, instantiateItemAsset } from './itemRegistry';
+import { generateCombinatorialNpc } from './npcTemplates';
 import { createSeededRng, type SeededRng, type WeightedItem } from './rng';
 import type {
   AdvanceSimOptions,
   AffordanceTag,
+  CustomWorldConfig,
   HistoryEvent,
   HistoryEventType,
   RumorPacket,
@@ -14,6 +17,7 @@ import type {
   SimWorld,
   WorldCartridge,
 } from './types';
+import { compileCustomWorldBlueprint } from './worldBlueprints';
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(val)));
@@ -43,10 +47,12 @@ function deepCloneWorld(world: SimWorld): SimWorld {
       grudges: { ...a.grudges },
       activePlan: [...a.activePlan],
       bribedByFactionIds: a.bribedByFactionIds ? [...a.bribedByFactionIds] : [],
+      profile: a.profile ? { ...a.profile } : undefined,
     })),
     assets: world.assets.map((as) => ({
       ...as,
       tags: [...as.tags],
+      trackerEffect: as.trackerEffect ? { ...as.trackerEffect } : undefined,
     })),
     clocks: world.clocks.map((c) => ({ ...c })),
     history: world.history.map((h) => ({
@@ -289,43 +295,6 @@ function moveActorWithAssets(world: SimWorld, actor: SimActor, destNodeId: strin
   }
 }
 
-function buildUniqueActorName(
-  firstNameDeck: string[],
-  lastNameDeck: string[],
-  usedNames: Set<string>,
-  rng: SeededRng
-): string {
-  const first = firstNameDeck.pop() ?? `Operative${usedNames.size + 1}`;
-  const last = lastNameDeck.pop() ?? rng.pick(['Vance', 'Crowe', 'Mercer', 'Voss']);
-  const full = `${first} ${last}`;
-  usedNames.add(full);
-  return full;
-}
-
-function deriveActorTags(
-  role: string,
-  drives: SimActor['drives'],
-  isLeader: boolean
-): AffordanceTag[] {
-  const tags = new Set<AffordanceTag>();
-  if (isLeader || /captain|regent|lord|treasurer|arch-factor|commander|minister/i.test(role)) {
-    tags.add('high_status');
-  }
-  if (drives.greed >= 58 || drives.loyalty <= 46 || /broker|purser|clerk|auditor|forger|smuggler|fence/i.test(role)) {
-    tags.add('corruptible');
-  }
-  if (/enforcer|gunner|warden|cutthroat|sergeant|inquisitor|knight|captain/i.test(role)) {
-    tags.add('lethal');
-  }
-  if (/auditor|spymaster|broker|scribe|officer|forger|splicer/i.test(role) || isLeader) {
-    tags.add('leverage');
-  }
-  if (/smuggler|fence|runner|forger|salvager/i.test(role)) {
-    tags.add('black_market');
-  }
-  return Array.from(tags);
-}
-
 /**
  * Utility-AI action evaluator and mutator for a single deterministic simulation tick.
  * Every executed event mutates real state and leaves verifiable physical/social traces.
@@ -334,7 +303,8 @@ function runSingleTick(
   world: SimWorld,
   cartridge: WorldCartridge,
   tickNumber: number,
-  preSimMode: boolean
+  preSimMode: boolean,
+  clockSpeed: 'SLOW' | 'NORMAL' | 'FAST' = 'NORMAL'
 ): void {
   const rng = createSeededRng(`${world.cartridgeId}::${world.seed}::tick::${tickNumber}`);
   const detentionNodeId = getDetentionNodeId(world, cartridge);
@@ -1284,10 +1254,12 @@ function runSingleTick(
     return c.current < cap;
   });
   let clockNote = '';
-  if (openClocks.length > 0) {
+  const skipSlowTick = !preSimMode && clockSpeed === 'SLOW' && tickNumber % 2 === 1;
+  if (openClocks.length > 0 && !skipSlowTick) {
     const clk = rng.pick(openClocks);
     const cap = preSimMode ? Math.max(1, clk.max - 2) : clk.max;
-    clk.current = Math.min(cap, clk.current + 1);
+    const step = !preSimMode && clockSpeed === 'FAST' ? 2 : 1;
+    clk.current = Math.min(cap, clk.current + step);
     clockNote = ` (${clk.name} ${clk.current}/${clk.max})`;
   }
 
@@ -1334,12 +1306,13 @@ export function advanceSimTicks(
 ): SimWorld {
   const safeTicks = Math.max(0, Math.floor(ticks));
   const next = deepCloneWorld(world);
-  const cartridge = getWorldCartridge(next.cartridgeId);
+  const cartridge = options.cartridgeOverride ?? getWorldCartridge(next.cartridgeId);
   const preSimMode = Boolean(options.preSimMode);
+  const clockSpeed = options.clockSpeed ?? cartridge.clockSpeed ?? 'NORMAL';
 
   for (let i = 0; i < safeTicks; i += 1) {
     next.tick += 1;
-    runSingleTick(next, cartridge, next.tick, preSimMode);
+    runSingleTick(next, cartridge, next.tick, preSimMode, clockSpeed);
   }
 
   if (yearsElapsed > 0 && next.scopeMode === 'CHRONICLE') {
@@ -1351,14 +1324,18 @@ export function advanceSimTicks(
 
 /**
  * Deterministically generates a full SimWorld from a WorldCartridge + string seed,
- * then executes `preSimTicks` (default 50) of autonomous pre-game history BEFORE Turn 1.
+ * optionally compiling a CustomWorldConfig, then executes `preSimTicks` (default 50)
+ * of autonomous pre-game history BEFORE Turn 1.
  */
 export function generateWorld(
   cartridgeId: string,
   seed: string,
-  preSimTicks = 50
+  preSimTicks = 50,
+  customConfig?: CustomWorldConfig
 ): SimWorld {
-  const cartridge = getWorldCartridge(cartridgeId);
+  const cartridge = customConfig
+    ? compileCustomWorldBlueprint(customConfig)
+    : getWorldCartridge(cartridgeId);
   const normalizedSeed = seed.trim().length > 0 ? seed.trim() : 'iron-seed-01';
   const rng = createSeededRng(`${cartridge.id}::${normalizedSeed}::init`);
 
@@ -1391,15 +1368,14 @@ export function generateWorld(
     leaderId: null,
   }));
 
-  // 3. Spawn 14-20 procedurally named actors with UNIQUE first names drawn WITHOUT replacement
+  // 3. Spawn 14-20 combinatorial NPCs with UNIQUE first names & rich NpcProfile
   const targetActorCount = clamp(
     rng.int(cartridge.actorCountMin, cartridge.actorCountMax),
     14,
     20
   );
-  const firstNameDeck = rng.shuffle(Array.from(new Set(cartridge.firstNames)));
-  const lastNameDeck = rng.shuffle(Array.from(new Set(cartridge.lastNames)));
   const usedNames = new Set<string>();
+  const usedFirstNames = new Set<string>();
   const actors: SimActor[] = [];
 
   const pushActor = (params: {
@@ -1407,35 +1383,35 @@ export function generateWorld(
     factionId: string | null;
     locationId: string;
     isLeader: boolean;
+    forcedName?: string;
   }): SimActor => {
     const id = `act_${actors.length + 1}`;
-    const drives = {
-      greed: rng.int(params.isLeader ? 40 : 20, 92),
-      ambition: rng.int(params.isLeader ? 65 : 22, 95),
-      fear: rng.int(12, params.isLeader ? 55 : 85),
-      loyalty: rng.int(params.isLeader ? 55 : 18, 92),
-    };
-    const actor: SimActor = {
-      id,
-      name: buildUniqueActorName(firstNameDeck, lastNameDeck, usedNames, rng),
-      role: params.role,
-      factionId: params.factionId,
-      locationId: params.locationId,
-      alive: true,
-      status: 'FREE',
-      drives,
-      tags: deriveActorTags(params.role, drives, params.isLeader),
-      want: rng.pick(cartridge.rolePools.wants),
-      secret: null,
-      secrets: [],
-      leverage: null,
-      grudges: {},
-      activePlan: [],
-      bribedByFactionIds: [],
-    };
+    const actor = generateCombinatorialNpc(
+      rng,
+      cartridge,
+      params.factionId,
+      params.locationId,
+      params.role,
+      usedNames,
+      {
+        actorId: id,
+        isLeader: params.isLeader,
+        forcedName: params.forcedName,
+        usedFirstNames,
+      }
+    );
     actors.push(actor);
     return actor;
   };
+
+  // Pre-register pinned NPC first names so generated leaders/members never collide with custom cast
+  const pinnedList = (cartridge.pinnedNpcs ?? [])
+    .filter((p) => p.name.trim().length > 0)
+    .slice(0, 5);
+  for (const pinned of pinnedList) {
+    const firstToken = pinned.name.trim().split(/\s+/)[0]?.toLowerCase();
+    if (firstToken) usedFirstNames.add(firstToken);
+  }
 
   // Spawn 1 leader + 2 core members per faction first
   for (const ftpl of cartridge.factionTemplates) {
@@ -1461,6 +1437,26 @@ export function generateWorld(
         isLeader: false,
       });
     }
+  }
+
+  // Spawn any custom pinned NPCs into their selected factions
+  for (const pinned of pinnedList) {
+    if (actors.length >= 20) break;
+    const faction =
+      pinned.factionIndex >= 0 && factions.length > 0
+        ? factions[pinned.factionIndex % factions.length]
+        : null;
+    const factionNodes = faction
+      ? nodes.filter((n) => n.controllerFactionId === faction.id)
+      : nodes;
+    const spawnNode = rng.pick(factionNodes.length > 0 ? factionNodes : nodes);
+    pushActor({
+      role: pinned.role.trim() || 'Wildcard Operative',
+      factionId: faction?.id ?? null,
+      locationId: spawnNode.id,
+      isLeader: false,
+      forcedName: pinned.name.trim(),
+    });
   }
 
   // Fill remaining actor slots with a mix of faction lieutenants & unaffiliated wildcards
@@ -1490,7 +1486,7 @@ export function generateWorld(
     fillIdx += 1;
   }
 
-  // 4. Distribute initial assets
+  // 4. Distribute initial blueprint assets + world-filtered Global Item Registry floor items
   const assets: SimAsset[] = cartridge.assetTemplates.map((tpl) => {
     const startNode = nodes.find((n) => n.id === tpl.startingNodeId) ?? nodes[0];
     const matchingOwner =
@@ -1514,6 +1510,25 @@ export function generateWorld(
       tags: [...tpl.tags],
       originEventId: null,
     };
+  });
+
+  // Seed 3 era-appropriate items from the Global Item Registry onto thematic world nodes
+  const worldItemPool = getItemsForWorld(
+    cartridge.eraPools ?? ['universal'],
+    cartridge.id
+  ).filter((def) => !assets.some((as) => as.name.toLowerCase() === def.name.toLowerCase()));
+  const shuffledPool = rng.shuffle(worldItemPool).slice(0, 3);
+  const thematicNodes = nodes.filter(
+    (n) =>
+      n.tags.includes('black_market') ||
+      n.tags.includes('supply_hub') ||
+      n.tags.includes('dark')
+  );
+  shuffledPool.forEach((itemDef, idx) => {
+    const hostNode = rng.pick(thematicNodes.length > 0 ? thematicNodes : nodes);
+    assets.push(
+      instantiateItemAsset(itemDef, hostNode.id, null, `world_${idx + 1}`)
+    );
   });
 
   // 5. Instantiate clocks
@@ -1542,5 +1557,9 @@ export function generateWorld(
   };
 
   // 6. Execute autonomous pre-game history ticks with preSimMode caps (clock max-2, clean clue budget)
-  return advanceSimTicks(initialWorld, preSimTicks, 0, { preSimMode: true });
+  return advanceSimTicks(initialWorld, preSimTicks, 0, {
+    preSimMode: true,
+    cartridgeOverride: cartridge,
+    clockSpeed: cartridge.clockSpeed,
+  });
 }

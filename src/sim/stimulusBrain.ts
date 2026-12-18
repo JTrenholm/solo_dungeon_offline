@@ -37,6 +37,8 @@ export interface StimulusClassification {
   scores: Record<StimulusType, number>;
   features: string[];
   brainSource: BrainSource;
+  lowEvidence?: boolean;
+  matchedLexicalWeight?: number;
 }
 
 export interface BrainStats {
@@ -305,26 +307,40 @@ export function classifyStimulus(
   const logits: Record<StimulusType, number> = { ...BASE_WEIGHTS.bias };
 
   let usedLocalDelta = false;
+  let matchedLexicalWeight = 0;
 
   for (const feat of features) {
+    const isLexicalToken = !feat.startsWith('feat:') && !/^\[[A-Z]+\]$/.test(feat);
+
     const baseRow = BASE_WEIGHTS.weights[feat];
     if (baseRow) {
+      let maxPositiveInRow = 0;
       for (const st of STIMULUS_TYPES) {
         const w = baseRow[st];
         if (typeof w === 'number') {
           logits[st] += w;
+          if (w > maxPositiveInRow) maxPositiveInRow = w;
         }
+      }
+      if (isLexicalToken && maxPositiveInRow > 0) {
+        matchedLexicalWeight += maxPositiveInRow;
       }
     }
 
     const deltaRow = localDeltaCache[feat];
     if (deltaRow) {
+      let maxPositiveDelta = 0;
       for (const st of STIMULUS_TYPES) {
         const dw = deltaRow[st];
         if (typeof dw === 'number' && dw !== 0) {
-          logits[st] += clamp(dw, -DELTA_CLAMP, DELTA_CLAMP);
+          const clampedDw = clamp(dw, -DELTA_CLAMP, DELTA_CLAMP);
+          logits[st] += clampedDw;
           usedLocalDelta = true;
+          if (clampedDw > maxPositiveDelta) maxPositiveDelta = clampedDw;
         }
+      }
+      if (isLexicalToken && maxPositiveDelta > 0) {
+        matchedLexicalWeight += maxPositiveDelta;
       }
     }
   }
@@ -362,6 +378,29 @@ export function classifyStimulus(
     }
   }
 
+  const hasForcingEntitySlot =
+    syntaxFeatures.includes('feat:self_talk') ||
+    syntaxFeatures.includes('feat:hold_fire') ||
+    syntaxFeatures.includes('feat:has_exit') ||
+    syntaxFeatures.includes('feat:has_subject') ||
+    syntaxFeatures.includes('feat:has_proof');
+
+  // OOD Evidence Gate: empty/whitespace, gibberish, pure flavor emotes, or out-of-setting fantasy verbs
+  const isLowEvidence =
+    skeleton.trim().length === 0 ||
+    (matchedLexicalWeight < 0.45 && !syntaxFeatures.includes('feat:self_talk')) ||
+    (bestProb < 0.3 && !hasForcingEntitySlot);
+
+  const finalStimulus: StimulusType = isLowEvidence
+    ? syntaxFeatures.includes('feat:self_target')
+      ? 'RECOVER_PREP'
+      : 'INSPECT'
+    : bestStimulus;
+
+  const finalConfidence = isLowEvidence
+    ? Math.round(Math.min(bestProb, 0.28) * 1000) / 1000
+    : Math.round(bestProb * 1000) / 1000;
+
   const brainSource: BrainSource = usedMiniLm
     ? 'hybrid-minilm'
     : usedLocalDelta
@@ -369,11 +408,13 @@ export function classifyStimulus(
       : 'base-weights';
 
   return {
-    stimulus: bestStimulus,
-    confidence: Math.round(bestProb * 1000) / 1000,
+    stimulus: finalStimulus,
+    confidence: finalConfidence,
     scores,
     features,
     brainSource,
+    lowEvidence: isLowEvidence,
+    matchedLexicalWeight: Math.round(matchedLexicalWeight * 100) / 100,
   };
 }
 

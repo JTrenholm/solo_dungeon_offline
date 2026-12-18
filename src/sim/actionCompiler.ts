@@ -76,6 +76,9 @@ export interface TacticalAdvantage {
 export interface CompileActionOptions {
   tacticalAdvantage?: TacticalAdvantage | null;
   knownRumorIds?: string[];
+  crewActorIds?: string[];
+  playerVitality?: number;
+  playerMaxVitality?: number;
   overridePrimitive?: ActionPrimitive | null;
   overrideStimulus?: StimulusType | null;
   overrideTargetActorId?: string | null;
@@ -538,8 +541,30 @@ function compileCoreContract(
   const exitLabel = targetExit ? targetExit.name : 'the next corridor';
   const assetLabel = usedAsset ? usedAsset.name : 'the target object';
 
-  // --- TYPE-CHECK 1: SELF-TARGETED STRIKE ---
-  if (stimulus === 'STRIKE' && finalSlots.targetKind === 'SELF') {
+  // --- TYPE-CHECK 0: LOW-EVIDENCE / OOD / EMOTE ABSTENTION ---
+  if (
+    !options.overrideStimulus &&
+    !options.overridePrimitive &&
+    classification.lowEvidence
+  ) {
+    feasibility = 'AMBIGUOUS_INTENT';
+    hostile = false;
+    stimulus = classification.stimulus;
+    primitive = mapStimulusToPrimitive(stimulus);
+    targetActor = null;
+    targetExit = null;
+    finalSlots.targetActorId = null;
+    finalSlots.exitId = null;
+    baseChance = 50;
+    finalChance = 50;
+    warning =
+      'No clear world action detected. Pick an intent chip below, rephrase what you physically do, or log as a flavor beat.';
+    suggestedPivots = buildSafeNoTargetPivots(currentNode);
+    affordanceChain.push('Ambiguous / Emote / Out-of-Domain -> No High-Impact World Mutation');
+    successPreview = `Pure flavor beat in ${currentNode.name} — zero security, credit, loot, or faction mutations.`;
+    failForwardPreview = `No tactical consequence — pick an intent chip or rephrase to act on ${currentNode.name}.`;
+  } else if (stimulus === 'STRIKE' && finalSlots.targetKind === 'SELF') {
+    // --- TYPE-CHECK 1: SELF-TARGETED STRIKE ---
     feasibility = 'SELF_TARGETED';
     baseChance = 100;
     finalChance = 100;
@@ -740,6 +765,30 @@ function compileCoreContract(
       affordanceChain.push('Rumor Hub -> Local Leads & Secrets');
     }
 
+    // Mid-threat rest/recovery & full-Vitality guards
+    if (stimulus === 'RECOVER_PREP') {
+      const crewSet = new Set(options.crewActorIds ?? []);
+      const activeThreatNpcs = localActors.filter(
+        (a) => a.alive && a.status !== 'DEAD' && a.status !== 'CAPTIVE' && !crewSet.has(a.id)
+      );
+      if (activeThreatNpcs.length > 0 && !finalSlots.restraints.selfTalk) {
+        modifiers.push({ label: 'Active Threat in Room', delta: -35 });
+        const threatMsg = `Unsafe to rest/sleep with ${activeThreatNpcs[0].name} active in ${currentNode.name}!`;
+        warning = warning ? `${warning} ${threatMsg}` : threatMsg;
+        affordanceChain.push(
+          `Active Opposition (${activeThreatNpcs[0].name}) -> Exposed While Resting (-35%)`
+        );
+      }
+      if (
+        typeof options.playerVitality === 'number' &&
+        typeof options.playerMaxVitality === 'number' &&
+        options.playerVitality >= options.playerMaxVitality
+      ) {
+        const fullHpMsg = `Already at full Vitality (${options.playerVitality}/${options.playerMaxVitality}) — bracing instead of healing.`;
+        warning = warning ? `${warning} ${fullHpMsg}` : fullHpMsg;
+      }
+    }
+
     // Security & opposition friction
     if (
       ['STRIKE', 'MANIPULATE_ENV', 'TRANSFER_ITEM'].includes(stimulus) &&
@@ -748,7 +797,12 @@ function compileCoreContract(
       modifiers.push({ label: 'Fortified Security', delta: -10 });
       affordanceChain.push('Fortified Defenses -> Elevated Opposition');
     }
-    if (stimulus === 'STRIKE' && targetActor?.tags.includes('lethal')) {
+    if (stimulus === 'STRIKE' && targetActor?.status === 'CAPTIVE') {
+      modifiers.push({ label: 'Restrained Captive Target', delta: 25 });
+      const captiveMsg = `${targetActor.name} is CAPTIVE and restrained — attacking a helpless prisoner draws ruthless heat.`;
+      warning = warning ? `${warning} ${captiveMsg}` : captiveMsg;
+      affordanceChain.push('Restrained Captive -> No Counter-Fire, High Faction Heat');
+    } else if (stimulus === 'STRIKE' && targetActor?.tags.includes('lethal')) {
       modifiers.push({ label: 'Armed Lethal Target', delta: -8 });
     }
     if (stimulus === 'STRIKE' && finalSlots.restraints.nonLethal) {
@@ -1027,6 +1081,35 @@ export function executeContract(
   const effectiveStimulus: StimulusType =
     contract.stimulus ?? mapPrimitiveToStimulus(contract.primitive);
 
+  // --- SPECIAL REALITY PATH 0: AMBIGUOUS / EMOTE / OOD ---
+  if (contract.feasibility === 'AMBIGUOUS_INTENT') {
+    playerMutations.push(
+      `No clear tactical action taken in ${currentNode.name} (flavor beat — zero world state, credit, or loot mutations).`
+    );
+    const beforeHistoryLen = working.history.length;
+    const worldAfterTick = advanceSimTicks(working, 1, 0, { preSimMode: false });
+    const offscreenEvent =
+      worldAfterTick.history.length > beforeHistoryLen
+        ? worldAfterTick.history[worldAfterTick.history.length - 1]
+        : null;
+    return {
+      world: worldAfterTick,
+      nextPlayerNodeId,
+      roll: safeRoll,
+      finalChance: contract.finalChance,
+      tier: 'CLEAN_HIT',
+      succeeded: false,
+      playerMutations,
+      offscreenEvent,
+      tacticalAdvantageGranted: null,
+      acquiredAsset: null,
+      npcReaction: null,
+      lootedCredits: 0,
+      fencedAssetId: null,
+      presentActorsCount,
+    };
+  }
+
   // --- SPECIAL REALITY PATH 1: SELF-TARGETED STRIKE ---
   if (contract.feasibility === 'SELF_TARGETED') {
     playerMutations.push(
@@ -1171,41 +1254,50 @@ export function executeContract(
       case 'COERCE': {
         if (targetActor) {
           const hasProof =
-            Boolean(contract.slots?.proofAssetId) ||
-            contract.modifiers.some((m) => m.label === 'Verified Proof');
-          targetActor.drives.loyalty = clamp(targetActor.drives.loyalty - 32, 0, 100);
-          targetActor.status = 'HIDING';
-          targetActor.activePlan = [];
-          const carried = working.assets.find((a) => a.ownerActorId === targetActor.id);
-          if (carried) {
-            carried.ownerActorId = null;
-            carried.locationId = currentNode.id;
-            acquiredAsset = { ...carried };
+            contract.feasibility !== 'MISSING_PROOF' &&
+            (Boolean(contract.slots?.proofAssetId) ||
+              contract.modifiers.some((m) => m.label === 'Verified Proof'));
+
+          if (!hasProof) {
+            targetActor.drives.loyalty = clamp(targetActor.drives.loyalty - 10, 0, 100);
             playerMutations.push(
-              `${targetActor.name} folded under leverage (loyalty -> ${targetActor.drives.loyalty}), stood down without fighting, and surrendered ${carried.name}.`
+              `${targetActor.name} was rattled by your bluff (loyalty -> ${targetActor.drives.loyalty}), but refused to surrender any gear or credits without hard proof.`
             );
           } else {
-            playerMutations.push(
-              `${targetActor.name} folded under leverage (loyalty -> ${targetActor.drives.loyalty}), abandoned their post, and agreed to look the other way.`
-            );
-          }
-          // Conservation of Economy: verified-proof coerce extracts real hush credits ONCE from node/faction wealth
-          if (hasProof && !targetActor.looted) {
-            const hushMoney = Math.min(55, Math.max(15, Math.round(currentNode.wealth * 0.6)));
-            if (currentNode.wealth >= hushMoney) {
-              currentNode.wealth = clamp(currentNode.wealth - hushMoney, 0, 100);
-              targetActor.looted = true;
-              lootedCredits += hushMoney;
+            targetActor.drives.loyalty = clamp(targetActor.drives.loyalty - 32, 0, 100);
+            targetActor.status = 'HIDING';
+            targetActor.activePlan = [];
+            const carried = working.assets.find((a) => a.ownerActorId === targetActor.id);
+            if (carried) {
+              carried.ownerActorId = null;
+              carried.locationId = currentNode.id;
+              acquiredAsset = { ...carried };
               playerMutations.push(
-                `${targetActor.name} paid ¢${hushMoney} in hush money drawn from local coffers.`
+                `${targetActor.name} folded under verified leverage (loyalty -> ${targetActor.drives.loyalty}), stood down without fighting, and surrendered ${carried.name}.`
+              );
+            } else {
+              playerMutations.push(
+                `${targetActor.name} folded under verified leverage (loyalty -> ${targetActor.drives.loyalty}), abandoned their post, and agreed to look the other way.`
               );
             }
-          }
-          if (targetActor.factionId) {
-            const fac = working.factions.find((f) => f.id === targetActor.factionId);
-            if (fac) {
-              fac.influence = clamp(fac.influence - 6, 0, 100);
-              playerMutations.push(`${fac.name} lost internal grip (-6 influence).`);
+            // Conservation of Economy: verified-proof coerce extracts real hush credits ONCE from node/faction wealth
+            if (!targetActor.looted) {
+              const hushMoney = Math.min(55, Math.max(15, Math.round(currentNode.wealth * 0.6)));
+              if (currentNode.wealth >= hushMoney) {
+                currentNode.wealth = clamp(currentNode.wealth - hushMoney, 0, 100);
+                targetActor.looted = true;
+                lootedCredits += hushMoney;
+                playerMutations.push(
+                  `${targetActor.name} paid ¢${hushMoney} in hush money drawn from local coffers.`
+                );
+              }
+            }
+            if (targetActor.factionId) {
+              const fac = working.factions.find((f) => f.id === targetActor.factionId);
+              if (fac) {
+                fac.influence = clamp(fac.influence - 6, 0, 100);
+                playerMutations.push(`${fac.name} lost internal grip (-6 influence).`);
+              }
             }
           }
         }
@@ -1261,6 +1353,7 @@ export function executeContract(
 
       case 'STRIKE': {
         if (targetActor) {
+          const wasCaptive = targetActor.status === 'CAPTIVE';
           const nonLethal = Boolean(contract.restraints?.nonLethal);
           if (nonLethal) {
             targetActor.status = 'CAPTIVE';
@@ -1276,7 +1369,23 @@ export function executeContract(
             targetActor.alive = false;
             targetActor.status = 'DEAD';
             targetActor.activePlan = [];
-            playerMutations.push(`Eliminated ${targetActor.name} in ${currentNode.name}.`);
+            playerMutations.push(
+              wasCaptive
+                ? `Executed restrained captive ${targetActor.name} in ${currentNode.name} (ruthless act).`
+                : `Eliminated ${targetActor.name} in ${currentNode.name}.`
+            );
+          }
+          if (wasCaptive) {
+            const outragedFac =
+              (targetActor.factionId
+                ? working.factions.find((f) => f.id === targetActor.factionId)
+                : null) ?? controllerFaction;
+            if (outragedFac) {
+              outragedFac.heat = clamp(outragedFac.heat + 14, 0, 100);
+              playerMutations.push(
+                `Ruthless Act: ${outragedFac.name} heat spiked to ${outragedFac.heat}.`
+              );
+            }
           }
           for (const as of working.assets) {
             if (as.ownerActorId === targetActor.id) {
@@ -1298,7 +1407,9 @@ export function executeContract(
           emitLocalizedPlayerRumor(
             working,
             currentNode.id,
-            `Gunfire and chaos in ${currentNode.name}—${targetActor.name} went down.`
+            wasCaptive
+              ? `Word spread fast that a restrained captive (${targetActor.name}) was struck down in cold blood inside ${currentNode.name}.`
+              : `Gunfire and chaos in ${currentNode.name}—${targetActor.name} went down.`
           );
         }
         break;

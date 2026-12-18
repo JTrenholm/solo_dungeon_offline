@@ -2,20 +2,13 @@ import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 
-// Register offline-capable Service Worker using relative path for root & subpath hosting
-// Automatically checks for updates and reloads once if an older v1 cache controller was replaced
-if ('serviceWorker' in navigator) {
+// Register offline-capable Service Worker ONLY on top-level GitHub Pages production hosting
+if (
+  'serviceWorker' in navigator &&
+  window.location.hostname.endsWith('github.io') &&
+  window.self === window.top
+) {
   window.addEventListener('load', () => {
-    const hadController = Boolean(navigator.serviceWorker.controller);
-    let reloaded = false;
-
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (hadController && !reloaded) {
-        reloaded = true;
-        window.location.reload();
-      }
-    });
-
     navigator.serviceWorker
       .register('./sw.js')
       .then((reg) => {

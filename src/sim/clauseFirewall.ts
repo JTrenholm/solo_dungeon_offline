@@ -8,14 +8,31 @@ export interface FirewallParseResult {
   syntaxFeatures: string[];
 }
 
-const OUTCOME_TAIL_REGEX =
-  /,?\s*\b(?:so\s+that\b.*|so\s+(?:they|he|she|it|everyone|the\s+\w+)\b.*|in\s+order\s+that\b.*|making\s+(?:them|him|her|everyone|the\s+\w+)\b.*|causing\s+(?:them|him|her|everyone|the\s+\w+)\b.*|until\s+(?:they|he|she|everyone)\b.*|and\s+(?:he|she|they)\s+(?:hands?\s+it\s+over|hands?\s+over|surrenders?|flees?|runs?\s+away|drops?|kills?|fights?|dies?|panics?|gives?\s+up|folds?|collapses?)\b.*)$/i;
+// Step 0: Neutralize literal bracketed placeholder tokens BEFORE entity/reflexive matching
+const LITERAL_PLACEHOLDER_TOKEN_REGEX =
+  /\[(SELF|TARGET|SUBJECT|EXIT|ASSET|ROOM|FACTION)\]/gi;
+
+// Expanded godmoding & forced-outcome strippers (match earliest tail)
+const OUTCOME_TAIL_PATTERNS: RegExp[] = [
+  /,?\s*\b(?:so\s+that\b.*|so\s+(?:they|he|she|it|everyone|the\s+\w+)\b.*|in\s+order\s+that\b.*|making\s+(?:them|him|her|everyone|the\s+\w+)\b.*|causing\s+(?:them|him|her|everyone|the\s+\w+)\b.*|until\s+(?:they|he|she|everyone)\b.*)$/i,
+  /,?\s*\b(?:and|then|until)\s+(?:every\s+\w+|everyone|all\s+(?:the\s+)?\w+|he|she|they|the\s+\w+)\s+(?:immediately\s+|instantly\s+)?(?:drops?\s+dead|dies?|falls?\s+dead|surrenders?|hands?\s+it\s+over|hands?\s+over|gives?\s+up|drops?\s+(?:his|her|their)\s+\w+|drops?|shoots?|kills?|fights?|flees?|runs?\s+away|explodes?|blows?\s+up|panics?|folds?|collapses?)\b.*$/i,
+  /,?\s*\b(?:and|then)\s+(?:i\s+)?(?:find|get|gain|loot|receive|discover|spawn)\s+(?:\d[\d,]*\s*(?:credits?|coins?|gold|cash|money)|all\s+(?:his|her|their)\s+gear)\b.*$/i,
+];
 
 const REFLEXIVE_REGEX =
   /\b(?:myself|my\s+own(?:\s+(?:head|chest|throat|face|temple|hand|arm|leg|body))?|my\s+(?:head|chest|throat|face|temple)|self)\b/i;
 
 const BODY_PART_REGEX =
   /\b(?:his|her|their|the|my|at|to|in|on|behind|into)\s+(?:head|hand|hands|back|arm|arms|chest|face|neck|throat|shoulder|leg|legs|eye|eyes|foot|feet|temple)\b/gi;
+
+const NON_VIOLENT_BODY_EMOTE_REGEX =
+  /\b(?:scratch(?:ing)?\s+my\s+head|shak(?:e|ing)\s+my\s+head|nod(?:ding)?\s+my\s+head|rub(?:bing)?\s+my\s+(?:eyes|temples|head)|clear(?:ing)?\s+my\s+head|bit(?:e|ing)\s+my\s+lip)\b/gi;
+
+const SELF_TALK_REGEX =
+  /\b(?:tell(?:ing)?|remind(?:ing)?|talk(?:ing)?\s+to|whisper(?:ing)?\s+to|steady(?:ing)?|calm(?:ing)?)\s+myself\b/gi;
+
+const BACK_UP_POSTURE_REGEX =
+  /\b(?:back(?:ing)?\s+up\s+(?:against|from|to)|step(?:ping)?\s+back(?:\s+(?:against|from|to))?)\b/gi;
 
 const GENERIC_ROLE_WORDS = [
   'captain',
@@ -92,11 +109,46 @@ function isClueMatchingActor(asset: SimAsset, actor: SimActor): boolean {
 }
 
 /**
+ * Step 0: Sanitize literal bracketed placeholder tokens in user text so
+ * input like "I tell [TARGET] to shoot [SELF] at [EXIT]" can NEVER spoof slots or emit [[SELF]].
+ */
+function sanitizeLiteralPlaceholderTokens(raw: string): string {
+  return raw.replace(LITERAL_PLACEHOLDER_TOKEN_REGEX, (_match, tok: string) => {
+    const upper = tok.toUpperCase();
+    if (upper === 'EXIT' || upper === 'ROOM') return 'somewhere';
+    if (upper === 'ASSET') return 'something';
+    if (upper === 'FACTION') return 'the group';
+    return 'someone';
+  });
+}
+
+/**
+ * Deterministically trim an anonymized skeleton to <= 180 chars on a clean word boundary
+ * without ever slicing a [TOKEN] placeholder in half.
+ */
+function trimSkeletonAtWordBoundary(skeleton: string, maxLen = 180): string {
+  if (skeleton.length <= maxLen) return skeleton;
+  const words = skeleton.split(' ');
+  const out: string[] = [];
+  let len = 0;
+  for (const w of words) {
+    if (!w) continue;
+    const nextLen = len === 0 ? w.length : len + 1 + w.length;
+    if (nextLen > maxLen) break;
+    out.push(w);
+    len = nextLen;
+  }
+  return out.join(' ').trim();
+}
+
+/**
  * Layer 1: Attempt-Only Clause & Role Firewall.
- * 1. Strips outcome-forcing tails ("so they kill each other", "so he surrenders", etc.)
- * 2. Extracts negations & restraints BEFORE verb/entity scoring
- * 3. Strictly binds SELF vs local Recipient (targetActorId) vs Subject (subjectActorId), Exits, and Assets
- * 4. Emits a proper-noun-free anonymizedSkeleton + compact syntaxFeatures for Layer 2
+ * 0. Neutralizes literal bracketed placeholder tokens ([SELF], [TARGET], etc.)
+ * 1. Strips outcome-forcing & godmode tails ("so they kill each other", "and every pirate drops dead", etc.)
+ * 2. Normalizes non-violent idioms & compound phrases before verb/reflexive scoring
+ * 3. Extracts negations & restraints BEFORE verb/entity scoring
+ * 4. Strictly binds SELF vs local Recipient (targetActorId) vs Subject (subjectActorId), Exits, and Assets
+ * 5. Emits a proper-noun-free, <=180-char anonymizedSkeleton + compact syntaxFeatures for Layer 2
  */
 export function parseAttemptFirewall(
   rawInput: string,
@@ -104,27 +156,78 @@ export function parseAttemptFirewall(
   playerNodeId: string,
   playerInventory: SimAsset[] = []
 ): FirewallParseResult {
-  const trimmed = (rawInput ?? '').trim().slice(0, 400);
+  // --- 0. LITERAL BRACKET TOKEN SANITIZER ---
+  const sanitizedRaw = sanitizeLiteralPlaceholderTokens((rawInput ?? '').trim().slice(0, 400));
 
-  // --- 1. OUTCOME STRIPPING (Player/World Separation) ---
-  let attemptClause = trimmed;
+  // --- 1. EXPANDED OUTCOME & GODMODE STRIPPING ---
+  let attemptClause = sanitizedRaw;
   let strippedOutcomeClause: string | null = null;
-  const outcomeMatch = OUTCOME_TAIL_REGEX.exec(trimmed);
-  if (outcomeMatch && outcomeMatch.index > 2) {
-    const candidateAttempt = trimmed.slice(0, outcomeMatch.index).replace(/[,\s;]+$/, '').trim();
-    const candidateTail = outcomeMatch[0].replace(/^[,\s]+/, '').trim();
+
+  let earliestIdx = -1;
+  let earliestTail = '';
+  for (const rx of OUTCOME_TAIL_PATTERNS) {
+    const match = rx.exec(sanitizedRaw);
+    if (match && match.index > 2) {
+      if (earliestIdx === -1 || match.index < earliestIdx) {
+        earliestIdx = match.index;
+        earliestTail = match[0];
+      }
+    }
+  }
+  if (earliestIdx > 2) {
+    const candidateAttempt = sanitizedRaw
+      .slice(0, earliestIdx)
+      .replace(/[,\s;]+$/, '')
+      .trim();
+    const candidateTail = earliestTail.replace(/^[,\s]+/, '').trim();
     if (candidateAttempt.length >= 3 && candidateTail.length >= 3) {
       attemptClause = candidateAttempt;
       strippedOutcomeClause = candidateTail;
     }
   }
 
-  // --- 2. NEGATION & RESTRAINT EXTRACTION (before verb/entity scoring) ---
-  let working = attemptClause;
+  // --- 2. IDIOMATIC VERB-PHRASE NORMALIZER (before restraint & reflexive binding) ---
+  let normalizedAttempt = attemptClause;
+  let selfTalk = false;
+  let backUpPosture = false;
+
+  // Compound fire- modifiers that are NOT firearm STRIKE
+  normalizedAttempt = normalizedAttempt
+    .replace(/\bfire[\s-]breathing\b/gi, 'flame breathing')
+    .replace(/\bfire\s+alarm\b/gi, 'deck alarm')
+    .replace(/\bfire\s+extinguisher\b/gi, 'foam extinguisher');
+
+  // Non-violent English idioms with combat-sounding verbs
+  normalizedAttempt = normalizedAttempt
+    .replace(/\b(?:kill(?:ing)?\s+time|pass(?:ing)?\s+the\s+time|bid(?:e|ing)\s+my\s+time)\b/gi, 'wait quietly')
+    .replace(/\bshoot(?:ing)?\s+a\s+(?:(?:quick|brief|fast|sharp|sideways)\s+)?(?:glance|look)\b/gi, 'glance')
+    .replace(/\bfire\s+up\s+(?:the\s+)?/gi, 'start up ');
+
+  // Non-violent body emotes (prevent SELF binding & STRIKE/TRAVERSE misfire)
+  normalizedAttempt = normalizedAttempt.replace(NON_VIOLENT_BODY_EMOTE_REGEX, 'ponder quietly');
+
+  // Self-talk ("tell myself to stay calm", "remind myself", etc.)
+  if (SELF_TALK_REGEX.test(normalizedAttempt)) {
+    selfTalk = true;
+    SELF_TALK_REGEX.lastIndex = 0;
+    normalizedAttempt = normalizedAttempt.replace(SELF_TALK_REGEX, 'steady myself');
+  }
+  SELF_TALK_REGEX.lastIndex = 0;
+
+  // Tactical backing up against a wall (posture, NOT room exit TRAVERSE)
+  if (BACK_UP_POSTURE_REGEX.test(normalizedAttempt)) {
+    backUpPosture = true;
+    BACK_UP_POSTURE_REGEX.lastIndex = 0;
+    normalizedAttempt = normalizedAttempt.replace(BACK_UP_POSTURE_REGEX, 'crouch from cover against');
+  }
+  BACK_UP_POSTURE_REGEX.lastIndex = 0;
+
+  // --- 3. NEGATION & RESTRAINT EXTRACTION (before verb/entity scoring) ---
+  let working = normalizedAttempt;
   let holdFire = false;
   let nonLethal = false;
   let stealthy = false;
-  let stayInRoom = false;
+  let stayInRoom = backUpPosture;
 
   const restraintRules: Array<{
     regex: RegExp;
@@ -133,7 +236,7 @@ export function parseAttemptFirewall(
   }> = [
     {
       regex:
-        /\b(?:without\s+(?:actually\s+)?(?:firing|shooting|attacking|striking|pulling\s+the\s+trigger|opening\s+fire)|not\s+(?:yet\s+)?(?:firing|shooting|attacking|opening\s+fire)|(?:do\s+not|don'?t)\s+(?:fire|shoot|attack|open\s+fire|pull\s+the\s+trigger)|hold(?:ing)?\s+(?:my\s+)?fire|no\s+shots?\s+fired)\b/gi,
+        /\b(?:without\s+(?:actually\s+)?(?:firing|shooting|attacking|striking|pulling\s+the\s+trigger|opening\s+fire)|not\s+(?:yet\s+)?(?:firing|shooting|attacking|opening\s+fire)|(?:definitely\s+)?(?:do\s+not|don'?t)\s+(?:fire|shoot|attack|harm|hurt|strike|open\s+fire|pull\s+the\s+trigger)|hold(?:ing)?\s+(?:my\s+)?fire|no\s+shots?\s+fired)\b/gi,
       onMatch: () => {
         holdFire = true;
       },
@@ -180,9 +283,9 @@ export function parseAttemptFirewall(
       return rule.strip ? ' ' : match;
     });
   }
-  const scoringClause = working.replace(/\s+/g, ' ').trim() || attemptClause;
+  const scoringClause = working.replace(/\s+/g, ' ').trim() || normalizedAttempt;
 
-  // --- 3. ROLE & ENTITY SLOT BINDING ---
+  // --- 4. ROLE & ENTITY SLOT BINDING ---
   const currentNode =
     world.nodes.find((n) => n.id === playerNodeId) ?? world.nodes[0];
   const localActors = world.actors.filter(
@@ -201,13 +304,13 @@ export function parseAttemptFirewall(
   let assetId: string | null = null;
   let proofAssetId: string | null = null;
 
-  // 3A. Reflexive detection FIRST (NEVER bind an enemy NPC!)
-  const isReflexive = REFLEXIVE_REGEX.test(scoringClause);
+  // 4A. Reflexive detection FIRST (NEVER bind an enemy NPC!)
+  const isReflexive = selfTalk || REFLEXIVE_REGEX.test(scoringClause);
   if (isReflexive) {
     targetKind = 'SELF';
   }
 
-  // 3B. Scan ALL actor name mentions left-to-right (distinguish Recipient vs Subject)
+  // 4B. Scan ALL actor name mentions left-to-right (distinguish Recipient vs Subject)
   interface ActorMention {
     actor: SimActor;
     index: number;
@@ -263,11 +366,9 @@ export function parseAttemptFirewall(
       if (second) {
         subjectActorId = second.actor.id;
       } else if (!first.isLocal && SPEECH_CLAIM_REGEX.test(scoringClause)) {
-        // E.g. "tell someone about Garrick" when Garrick is off-room
         subjectActorId = first.actor.id;
       }
     } else {
-      // Check generic role mentions ("captain", "guard", "medic", "enforcer", etc.)
       let matchedRoleWord: string | null = null;
       let matchedRoleIndex = Infinity;
       for (const roleWord of GENERIC_ROLE_WORDS) {
@@ -287,7 +388,9 @@ export function parseAttemptFirewall(
           );
           if (singular === 'leader') {
             const fac = world.factions.find((f) => f.id === a.factionId);
-            return fac?.leaderId === a.id || roleNorm.includes('captain') || roleNorm.includes('chief');
+            return (
+              fac?.leaderId === a.id || roleNorm.includes('captain') || roleNorm.includes('chief')
+            );
           }
           return (
             roleNorm.includes(singular) ||
@@ -323,7 +426,7 @@ export function parseAttemptFirewall(
     }
   }
 
-  // 3C. Match connected exits ONLY (rejecting body parts like "head", "hand", "back")
+  // 4C. Match connected exits ONLY (rejecting body parts like "head", "hand", "back")
   const clauseWithoutBodyParts = scoringClause.replace(BODY_PART_REGEX, ' ');
   const genericNodeWords = new Set([
     'bay',
@@ -355,7 +458,7 @@ export function parseAttemptFirewall(
     }
   }
 
-  // 3D. Match assets (inventory + floor/local-held) and proofAssetId
+  // 4D. Match assets (inventory + floor/local-held) and proofAssetId
   const localAssetPool: SimAsset[] = [
     ...playerInventory,
     ...world.assets.filter(
@@ -448,10 +551,9 @@ export function parseAttemptFirewall(
     }
   }
 
-  // --- 4. ANONYMIZED SKELETON (ZERO world-specific proper nouns survive!) ---
+  // --- 5. ANONYMIZED SKELETON (ZERO world-specific proper nouns survive, <= 180 chars!) ---
   let skeleton = scoringClause;
 
-  // Replace reflexive terms first
   if (isReflexive) {
     skeleton = skeleton.replace(
       /\b(?:myself|my\s+own(?:\s+(?:head|chest|throat|face|temple|hand|arm|leg|body))?|my\s+(?:head|chest|throat|face|temple)|self)\b/gi,
@@ -459,7 +561,6 @@ export function parseAttemptFirewall(
     );
   }
 
-  // Replace target & subject actor names (full, first, last)
   if (targetActorObj) {
     skeleton = replaceWholePhrase(skeleton, targetActorObj.name, '[TARGET]');
     for (const part of targetActorObj.name.split(/\s+/)) {
@@ -479,7 +580,6 @@ export function parseAttemptFirewall(
     }
   }
 
-  // Scrub ANY remaining world actor names so zero proper nouns leak
   for (const actor of world.actors) {
     skeleton = replaceWholePhrase(skeleton, actor.name, '[SUBJECT]');
     for (const part of actor.name.split(/\s+/)) {
@@ -487,7 +587,6 @@ export function parseAttemptFirewall(
     }
   }
 
-  // Replace connected exit name -> [EXIT], current room -> [ROOM], other nodes -> [ROOM]
   const exitObj = exitId ? connectedExits.find((e) => e.id === exitId) ?? null : null;
   if (exitObj) {
     skeleton = replaceWholePhrase(skeleton, exitObj.name, '[EXIT]');
@@ -504,15 +603,14 @@ export function parseAttemptFirewall(
     skeleton = replaceWholePhrase(skeleton, node.name, '[ROOM]');
   }
 
-  // Replace faction names -> [FACTION]
   for (const fac of world.factions) {
     skeleton = replaceWholePhrase(skeleton, fac.name, '[FACTION]');
   }
 
-  // Replace matched asset & proof asset names -> [ASSET]
-  const assetsToScrub = [matchedAsset, proofAssetId ? localAssetPool.find((a) => a.id === proofAssetId) ?? null : null].filter(
-    (a): a is SimAsset => Boolean(a)
-  );
+  const assetsToScrub = [
+    matchedAsset,
+    proofAssetId ? localAssetPool.find((a) => a.id === proofAssetId) ?? null : null,
+  ].filter((a): a is SimAsset => Boolean(a));
   for (const as of assetsToScrub) {
     const baseName = as.name.replace(/\(.*?\)/g, ' ').trim();
     skeleton = replaceWholePhrase(skeleton, as.name, '[ASSET]');
@@ -521,18 +619,26 @@ export function parseAttemptFirewall(
     }
   }
 
-  // Normalize casing (keep universal tokens uppercase, everything else lowercase)
-  const anonymizedSkeleton = skeleton
+  const normalizedSkeleton = skeleton
     .toLowerCase()
-    .replace(/\[(self|target|subject|exit|asset|room|faction)\]/g, (_, tok: string) => `[${tok.toUpperCase()}]`)
+    .replace(
+      /\[(self|target|subject|exit|asset|room|faction)\]/g,
+      (_, tok: string) => `[${tok.toUpperCase()}]`
+    )
     .replace(/\s+/g, ' ')
     .trim();
 
-  // --- 5. COMPACT SYNTAX FEATURES ---
+  // Clean 180-char word-boundary cap (never slices a [TOKEN] placeholder)
+  const anonymizedSkeleton = trimSkeletonAtWordBoundary(normalizedSkeleton, 180);
+
+  // --- 6. COMPACT SYNTAX FEATURES ---
   const syntaxFeatures: string[] = [];
   if (targetKind === 'SELF') syntaxFeatures.push('feat:self_target');
+  if (selfTalk) syntaxFeatures.push('feat:self_talk');
   if (targetActorId !== null) syntaxFeatures.push('feat:target_in_room');
-  if (missingTargetLabel !== null && targetActorId === null) syntaxFeatures.push('feat:target_missing');
+  if (missingTargetLabel !== null && targetActorId === null) {
+    syntaxFeatures.push('feat:target_missing');
+  }
   if (subjectActorId !== null) syntaxFeatures.push('feat:has_subject');
   if (exitId !== null) syntaxFeatures.push('feat:has_exit');
   if (assetId !== null) syntaxFeatures.push('feat:has_asset');
@@ -541,11 +647,7 @@ export function parseAttemptFirewall(
   if (stealthy) syntaxFeatures.push('feat:stealthy');
   if (nonLethal) syntaxFeatures.push('feat:non_lethal');
   if (stayInRoom) syntaxFeatures.push('feat:stay_in_room');
-  if (
-    playerInventory.some(
-      (a) => a.kind === 'WEAPON' || a.tags.includes('lethal')
-    )
-  ) {
+  if (playerInventory.some((a) => a.kind === 'WEAPON' || a.tags.includes('lethal'))) {
     syntaxFeatures.push('feat:has_weapon');
   }
   if (
@@ -573,6 +675,7 @@ export function parseAttemptFirewall(
         nonLethal,
         stealthy,
         stayInRoom,
+        selfTalk,
       },
     },
     anonymizedSkeleton,

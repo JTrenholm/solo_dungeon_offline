@@ -14,6 +14,7 @@
   },
   "weights": {
     "feat:self_target": { "STRIKE": 0.4, "RECOVER_PREP": 0.6 },
+    "feat:self_talk": { "RECOVER_PREP": 4.5, "DELIVER_CLAIM": -5.5, "STRIKE": -5.5 },
     "feat:target_in_room": { "STRIKE": 0.25, "DELIVER_CLAIM": 0.35, "COERCE": 0.35, "OFFER_DEAL": 0.35, "STEALTH_POSITION": 0.25 },
     "feat:target_missing": { "STRIKE": 0.15, "DELIVER_CLAIM": 0.15, "COERCE": 0.15 },
     "feat:has_subject": { "DELIVER_CLAIM": 2.4, "INSPECT": 0.2 },
@@ -25,7 +26,7 @@
     "feat:non_lethal": { "STRIKE": 0.9 },
     "feat:stay_in_room": { "TRAVERSE": -5.5, "STEALTH_POSITION": 0.9 },
     "feat:has_weapon": { "STRIKE": 0.15 },
-    "feat:env_tags": { "MANIPULATE_ENV": 0.4 },
+    "feat:env_tags": { "MANIPULATE_ENV": 0.2 },
 
     "shoot": { "STRIKE": 3.6 },
     "fire": { "STRIKE": 2.8, "MANIPULATE_ENV": 0.4 },
@@ -159,6 +160,11 @@
     "sweep": { "INSPECT": 2.5 },
     "scout": { "INSPECT": 2.8 },
     "gather": { "INSPECT": 2.4 },
+    "glance": { "INSPECT": 3.1 },
+    "start up": { "INSPECT": 2.6, "RECOVER_PREP": 0.8 },
+    "ponder": { "INSPECT": 2.4, "RECOVER_PREP": 1.0 },
+    "think": { "INSPECT": 2.2 },
+    "wait quietly": { "STEALTH_POSITION": 2.4, "RECOVER_PREP": 2.0 },
 
     "vent": { "MANIPULATE_ENV": 3.6 },
     "decompress": { "MANIPULATE_ENV": 3.7 },
@@ -257,6 +263,13 @@
     "stitch": { "RECOVER_PREP": 3.4 },
     "stim": { "RECOVER_PREP": 3.3 },
     "wounds": { "RECOVER_PREP": 2.6 },
-    "wound": { "RECOVER_PREP": 2.3 }
+    "wound": { "RECOVER_PREP": 2.3 },
+    "nap": { "RECOVER_PREP": 3.6 },
+    "sleep": { "RECOVER_PREP": 3.6 },
+    "doze": { "RECOVER_PREP": 3.4 },
+    "snooze": { "RECOVER_PREP": 3.4 },
+    "slumber": { "RECOVER_PREP": 3.4 },
+    "steady": { "RECOVER_PREP": 2.8 },
+    "calm": { "RECOVER_PREP": 2.4 }
   }
 }

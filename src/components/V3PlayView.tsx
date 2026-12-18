@@ -365,7 +365,13 @@ export function V3PlayView({
 
   const commitRollValue = useCallback(
     (rollVal: number) => {
-      if (!pendingContract || pendingContract.feasibility === 'NO_TARGET_PRESENT') return;
+      if (
+        !pendingContract ||
+        pendingContract.feasibility === 'NO_TARGET_PRESENT' ||
+        pendingContract.feasibility === 'AMBIGUOUS_INTENT'
+      ) {
+        return;
+      }
       const clamped = Math.max(1, Math.min(100, Math.round(rollVal)));
 
       // Silent Anti-Rot GOLD Learning when player manually overrode predicted stimulus
@@ -429,7 +435,8 @@ export function V3PlayView({
     if (
       !pendingContract ||
       rollingAnim?.active ||
-      pendingContract.feasibility === 'NO_TARGET_PRESENT'
+      pendingContract.feasibility === 'NO_TARGET_PRESENT' ||
+      pendingContract.feasibility === 'AMBIGUOUS_INTENT'
     ) {
       return;
     }
@@ -464,10 +471,44 @@ export function V3PlayView({
   };
 
   const handlePhysicalSubmit = () => {
-    if (pendingContract?.feasibility === 'NO_TARGET_PRESENT') return;
+    if (
+      pendingContract?.feasibility === 'NO_TARGET_PRESENT' ||
+      pendingContract?.feasibility === 'AMBIGUOUS_INTENT'
+    ) {
+      return;
+    }
     const val = Number.parseInt(physicalInput, 10);
     if (Number.isNaN(val) || val < 1 || val > 100) return;
     commitRollValue(val);
+  };
+
+  const handleLogFlavorBeat = () => {
+    if (!pendingContract) return;
+    const rawText = (pendingRawInput || draftInput || 'Paused and took in the room.').trim();
+    const now = Date.now();
+    const flavorEntry: V3CampaignState['log'][number] = {
+      id: `v3-flavor-${now}`,
+      turn: campaign.turn,
+      tick: campaign.world.tick,
+      nodeId: currentNode.id,
+      nodeName: currentNode.name,
+      kind: 'SYSTEM',
+      playerInput: rawText,
+      mutations: [`Flavor beat in ${currentNode.name} — no world state or clock changed.`],
+      timestamp: now,
+    };
+    sfx.playClick(1.02);
+    setPendingContract(null);
+    setPredictedStimulus(null);
+    setOverrodeStimulus(false);
+    setDraftInput('');
+    setPendingRawInput('');
+    setPhysicalInput('');
+    onUpdateCampaign({
+      ...campaign,
+      log: [...campaign.log, flavorEntry].slice(-80),
+      updatedAt: now,
+    });
   };
 
   const handlePickupAsset = (assetId: string, assetName: string) => {
@@ -572,6 +613,8 @@ export function V3PlayView({
     campaign.player.lastCrewDispatchTurn !== campaign.turn;
 
   const isRollBlocked = pendingContract?.feasibility === 'NO_TARGET_PRESENT';
+  const isAmbiguousIntent = pendingContract?.feasibility === 'AMBIGUOUS_INTENT';
+  const isActionRollDisabled = isRollBlocked || isAmbiguousIntent;
   const isSelfTargeted = pendingContract?.feasibility === 'SELF_TARGETED';
 
   return (
@@ -1722,7 +1765,7 @@ export function V3PlayView({
                   backgroundColor: 'var(--pg-bg)',
                   borderColor: isSelfTargeted
                     ? 'rgba(244, 63, 94, 0.75)'
-                    : isRollBlocked
+                    : isActionRollDisabled
                       ? 'rgba(245, 158, 11, 0.75)'
                       : 'var(--pg-accent)',
                 }}
@@ -1835,6 +1878,45 @@ export function V3PlayView({
                         ))}
                       </div>
                     )}
+                  </div>
+                )}
+
+                {/* AMBIGUOUS_INTENT Warning Banner + 1-Tap Log as Flavor Beat */}
+                {isAmbiguousIntent && (
+                  <div
+                    className="rounded-xl border border-amber-400/50 bg-slate-800/75 p-2.5 space-y-2"
+                    data-testid="preroll-ambiguous-banner"
+                  >
+                    <div className="flex items-center gap-2 text-xs font-mono text-amber-200">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+                      <span>
+                        {pendingContract.warning ??
+                          'No clear world action detected. Pick an intent chip below or log this as a harmless flavor beat.'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleLogFlavorBeat}
+                        className="text-[11px] font-mono font-bold px-3 py-1 rounded-lg border border-amber-400/60 bg-amber-500/20 text-amber-100 cursor-pointer pg-btn-tactile"
+                        data-testid="v3-log-flavor-btn"
+                      >
+                        ✦ Log as Flavor Beat
+                      </button>
+                      {pendingContract.suggestedPivots?.map((pivot, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => {
+                            setDraftInput(pivot.promptText);
+                            handleCompileInput(pivot.promptText);
+                          }}
+                          className="text-[11px] font-mono px-2.5 py-1 rounded-lg border border-slate-500/55 bg-slate-700/50 text-slate-100 cursor-pointer pg-btn-tactile"
+                        >
+                          ↪ {pivot.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -1964,7 +2046,7 @@ export function V3PlayView({
                         type="number"
                         min={1}
                         max={100}
-                        disabled={isRollBlocked}
+                        disabled={isActionRollDisabled}
                         value={physicalInput}
                         onChange={(e) => setPhysicalInput(e.target.value)}
                         onKeyDown={(e) => {
@@ -1976,7 +2058,7 @@ export function V3PlayView({
                       />
                       <button
                         type="button"
-                        disabled={isRollBlocked}
+                        disabled={isActionRollDisabled}
                         onClick={handlePhysicalSubmit}
                         className="px-3.5 py-1.5 rounded-lg font-mono text-xs font-bold cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed pg-btn-tactile"
                         style={{ backgroundColor: 'var(--pg-accent)', color: '#0b0e13' }}
@@ -1996,7 +2078,7 @@ export function V3PlayView({
                       )}
                       <button
                         type="button"
-                        disabled={isRollBlocked || Boolean(rollingAnim?.active)}
+                        disabled={isActionRollDisabled || Boolean(rollingAnim?.active)}
                         onClick={handleVirtualRoll}
                         className="px-4 py-2 rounded-xl font-mono text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed pg-btn-tactile"
                         style={{
@@ -2009,11 +2091,13 @@ export function V3PlayView({
                         <span>
                           {isRollBlocked
                             ? 'No Target Present'
-                            : rollingAnim?.active
-                              ? 'Rolling…'
-                              : isSelfTargeted
-                                ? 'Roll Self-Harm'
-                                : 'Roll d100'}
+                            : isAmbiguousIntent
+                              ? 'Pick Intent / Flavor'
+                              : rollingAnim?.active
+                                ? 'Rolling…'
+                                : isSelfTargeted
+                                  ? 'Roll Self-Harm'
+                                  : 'Roll d100'}
                         </span>
                       </button>
                     </div>

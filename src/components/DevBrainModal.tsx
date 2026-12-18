@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  ClipboardCheck,
   Copy,
   Cpu,
   Download,
+  Flame,
   Play,
   RotateCcw,
   X,
@@ -19,17 +21,45 @@ import {
   type BrainRegressionSummary,
   type BrainStats,
 } from '../sim/stimulusBrain';
+import { runFullStressTest, type StressTestReport } from '../sim/stressTester';
 
 interface DevBrainModalProps {
   open: boolean;
   onClose: () => void;
 }
 
+async function copyTextSafe(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback
+  }
+  try {
+    const el = document.createElement('textarea');
+    el.value = text;
+    el.setAttribute('readonly', '');
+    el.style.position = 'fixed';
+    el.style.opacity = '0';
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function DevBrainModal({ open, onClose }: DevBrainModalProps) {
   const [stats, setStats] = useState<BrainStats>(() => getBrainStats());
   const [suite, setSuite] = useState<BrainRegressionSummary | null>(null);
+  const [stressReport, setStressReport] = useState<StressTestReport | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedPack, setCopiedPack] = useState(false);
+  const [copiedStress, setCopiedStress] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -58,6 +88,27 @@ export function DevBrainModal({ open, onClose }: DevBrainModalProps) {
     );
   };
 
+  const handleRunStressTest = () => {
+    const report = runFullStressTest();
+    setStressReport(report);
+    setCopiedStress(false);
+    setStatusMessage(
+      `Stress test finished in ${report.elapsedMs}ms — Gauntlet ${report.gauntletPassed}/${report.gauntletTotal}, Fuzzer ${report.fuzzerCleanTurns}/${report.fuzzerTotalTurns} clean, ${report.invariantViolationCount} violation(s).`
+    );
+  };
+
+  const handleCopyStressReport = async () => {
+    if (!stressReport) return;
+    const ok = await copyTextSafe(stressReport.plainTextReport);
+    if (ok) {
+      setCopiedStress(true);
+      setStatusMessage('Copied full stress report to clipboard.');
+      window.setTimeout(() => setCopiedStress(false), 2200);
+    } else {
+      setStatusMessage('Clipboard unavailable — select and copy the text box below.');
+    }
+  };
+
   const handleDownloadPack = async () => {
     try {
       const pack = await exportBrainPack();
@@ -78,14 +129,14 @@ export function DevBrainModal({ open, onClose }: DevBrainModalProps) {
   };
 
   const handleCopyPack = async () => {
-    try {
-      const pack = await exportBrainPack();
-      const json = JSON.stringify(pack, null, 2);
-      await navigator.clipboard.writeText(json);
-      setCopied(true);
+    const pack = await exportBrainPack();
+    const json = JSON.stringify(pack, null, 2);
+    const ok = await copyTextSafe(json);
+    if (ok) {
+      setCopiedPack(true);
       setStatusMessage(`Copied pg-brain-pack.json (${pack.sampleCount} samples) to clipboard.`);
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
+      window.setTimeout(() => setCopiedPack(false), 2000);
+    } else {
       setStatusMessage('Clipboard unavailable in this browser context.');
     }
   };
@@ -212,7 +263,24 @@ export function DevBrainModal({ open, onClose }: DevBrainModalProps) {
           </div>
         </div>
 
-        {/* Action Buttons */}
+        {/* Punchy Full Stress Test CTA */}
+        <button
+          type="button"
+          onClick={handleRunStressTest}
+          className="w-full py-3 px-4 rounded-xl font-mono text-xs sm:text-sm font-bold flex items-center justify-center gap-2 cursor-pointer pg-btn-tactile border"
+          style={{
+            background:
+              'linear-gradient(135deg, rgba(244, 63, 94, 0.22) 0%, rgba(245, 158, 11, 0.22) 100%)',
+            borderColor: 'rgba(245, 158, 11, 0.65)',
+            color: '#fde68a',
+          }}
+          data-testid="dev-brain-stress-btn"
+        >
+          <Flame className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>Run Full Stress Test (35 Gauntlet + 150 Fuzz Turns)</span>
+        </button>
+
+        {/* Secondary Action Buttons */}
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -243,7 +311,7 @@ export function DevBrainModal({ open, onClose }: DevBrainModalProps) {
             style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
           >
             <Copy className="w-3.5 h-3.5" />
-            <span>{copied ? 'Copied JSON' : 'Copy JSON'}</span>
+            <span>{copiedPack ? 'Copied JSON' : 'Copy JSON'}</span>
           </button>
 
           <button
@@ -269,6 +337,135 @@ export function DevBrainModal({ open, onClose }: DevBrainModalProps) {
           >
             {statusMessage}
           </div>
+        )}
+
+        {/* Automated Stress-Test & Invariant Fuzzer Output */}
+        {stressReport && (
+          <section className="space-y-3" data-testid="dev-brain-stress-section">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span
+                className="text-xs font-mono uppercase tracking-wider font-bold"
+                style={{ color: 'var(--pg-accent)' }}
+              >
+                Automated Stress-Test &amp; Invariant Fuzzer Report
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCopyStressReport()}
+                className="px-3 py-1.5 rounded-lg font-mono text-xs font-bold flex items-center gap-1.5 cursor-pointer pg-btn-tactile"
+                style={{ backgroundColor: 'var(--pg-accent)', color: '#0b0e13' }}
+                data-testid="dev-brain-copy-stress-btn"
+              >
+                {copiedStress ? (
+                  <>
+                    <ClipboardCheck className="w-3.5 h-3.5" />
+                    <span>Copied Report!</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy Stress Report</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {/* 4 Compact Summary KPI Cards */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono">
+              <div
+                className="rounded-xl border p-2.5"
+                style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
+              >
+                <div className="text-[10px] uppercase" style={{ color: 'var(--pg-text-muted)' }}>
+                  Gauntlet Pass Rate
+                </div>
+                <div
+                  className={`text-sm font-bold mt-0.5 ${
+                    stressReport.gauntletPassed === stressReport.gauntletTotal
+                      ? 'text-emerald-300'
+                      : 'text-amber-300'
+                  }`}
+                  data-testid="stress-kpi-gauntlet"
+                >
+                  {stressReport.gauntletPassed}/{stressReport.gauntletTotal} (
+                  {Math.round(
+                    (stressReport.gauntletPassed / Math.max(1, stressReport.gauntletTotal)) * 100
+                  )}
+                  %)
+                </div>
+              </div>
+
+              <div
+                className="rounded-xl border p-2.5"
+                style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
+              >
+                <div className="text-[10px] uppercase" style={{ color: 'var(--pg-text-muted)' }}>
+                  Fuzz Turns Clean
+                </div>
+                <div
+                  className={`text-sm font-bold mt-0.5 ${
+                    stressReport.fuzzerCleanTurns === stressReport.fuzzerTotalTurns
+                      ? 'text-emerald-300'
+                      : 'text-amber-300'
+                  }`}
+                  data-testid="stress-kpi-fuzzer"
+                >
+                  {stressReport.fuzzerCleanTurns}/{stressReport.fuzzerTotalTurns}
+                </div>
+              </div>
+
+              <div
+                className="rounded-xl border p-2.5"
+                style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
+              >
+                <div className="text-[10px] uppercase" style={{ color: 'var(--pg-text-muted)' }}>
+                  Violations
+                </div>
+                <div
+                  className={`text-sm font-bold mt-0.5 ${
+                    stressReport.invariantViolationCount === 0
+                      ? 'text-emerald-300'
+                      : 'text-rose-300'
+                  }`}
+                  data-testid="stress-kpi-violations"
+                >
+                  {stressReport.invariantViolationCount}
+                </div>
+              </div>
+
+              <div
+                className="rounded-xl border p-2.5"
+                style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
+              >
+                <div className="text-[10px] uppercase" style={{ color: 'var(--pg-text-muted)' }}>
+                  Elapsed ms
+                </div>
+                <div
+                  className="text-sm font-bold mt-0.5 text-sky-300"
+                  data-testid="stress-kpi-elapsed"
+                >
+                  {stressReport.elapsedMs} ms
+                </div>
+              </div>
+            </div>
+
+            {/* Scrollable Monospace Failure Readout */}
+            <pre
+              className="w-full max-h-72 overflow-auto rounded-xl border p-3 text-[11px] font-mono leading-relaxed whitespace-pre-wrap break-words select-all"
+              style={{
+                backgroundColor: 'var(--pg-bg)',
+                borderColor:
+                  stressReport.invariantViolationCount > 0 ||
+                  stressReport.gauntletPassed < stressReport.gauntletTotal
+                    ? 'rgba(245, 158, 11, 0.45)'
+                    : 'rgba(16, 185, 129, 0.45)',
+                color: 'var(--pg-text)',
+              }}
+              data-testid="dev-brain-stress-report"
+            >
+              {stressReport.plainTextReport}
+            </pre>
+          </section>
         )}
 
         {/* Regression Suite Output */}

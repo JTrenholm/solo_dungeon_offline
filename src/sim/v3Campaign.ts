@@ -400,7 +400,10 @@ function applyPlayerSkillToContract(
   contract: PreRollContract,
   player: V3PlayerState
 ): PreRollContract {
-  if (contract.feasibility === 'SELF_TARGETED') {
+  if (
+    contract.feasibility === 'SELF_TARGETED' ||
+    contract.feasibility === 'AMBIGUOUS_INTENT'
+  ) {
     return contract;
   }
   const skillKey = mapSimSkillToPlayerKey(contract.skill);
@@ -421,6 +424,9 @@ function buildCompileOptions(
   return {
     ...extra,
     knownRumorIds: campaign.player.knownRumorIds,
+    crewActorIds: campaign.player.crewActorIds,
+    playerVitality: campaign.player.vitality,
+    playerMaxVitality: campaign.player.maxVitality,
     tacticalAdvantage: campaign.player.activeSetup
       ? {
           label: campaign.player.activeSetup.label,
@@ -654,6 +660,11 @@ export function resolveV3Turn(
 ): V3CampaignState {
   if (campaign.status === 'DEAD') return campaign;
 
+  const targetWasCaptive = Boolean(
+    contract.targetActorId &&
+      campaign.world.actors.find((a) => a.id === contract.targetActorId)?.status === 'CAPTIVE'
+  );
+
   const exec = executeContract(
     campaign.world,
     contract,
@@ -733,11 +744,20 @@ export function resolveV3Turn(
     );
   }
 
-  if (exec.succeeded && contract.feasibility !== 'SELF_TARGETED') {
+  if (
+    exec.succeeded &&
+    contract.feasibility !== 'SELF_TARGETED' &&
+    contract.feasibility !== 'AMBIGUOUS_INTENT'
+  ) {
     if (contract.stimulus === 'RECOVER_PREP') {
-      const healAmount = exec.tier === 'CRITICAL_HIT' ? 25 : 16;
-      vitalityDelta += healAmount;
-      mutations.push(`Recovered +${healAmount} VIT.`);
+      const missingVit = Math.max(0, nextPlayer.maxVitality - nextPlayer.vitality);
+      const actualHeal = Math.min(missingVit, exec.tier === 'CRITICAL_HIT' ? 25 : 16);
+      if (actualHeal > 0) {
+        vitalityDelta += actualHeal;
+        mutations.push(`Recovered +${actualHeal} VIT.`);
+      } else {
+        mutations.push('Already at full Vitality — braced and steadied gear instead of healing.');
+      }
     } else {
       switch (contract.primitive) {
         case 'INVESTIGATE_INTEL': {
@@ -807,7 +827,11 @@ export function resolveV3Turn(
         }
 
         case 'LEVERAGE_BLACKMAIL': {
-          if (targetActor && targetActor.alive) {
+          if (
+            targetActor &&
+            targetActor.alive &&
+            contract.feasibility !== 'MISSING_PROOF'
+          ) {
             if (!nextPlayer.crewActorIds.includes(targetActor.id)) {
               nextPlayer.crewActorIds.push(targetActor.id);
               mutations.push(
@@ -829,13 +853,7 @@ export function resolveV3Turn(
         }
 
         case 'SABOTAGE_ENVIRONMENT': {
-          if (
-            activeNode.controllerFactionId === null &&
-            !nextPlayer.ownedNodeIds.includes(activeNode.id)
-          ) {
-            nextPlayer.ownedNodeIds.push(activeNode.id);
-            mutations.push(`You established local control over ${activeNode.name}!`);
-          }
+          // Sabotage disrupts security and hazards only — never grants free territory ownership
           break;
         }
 
@@ -874,14 +892,17 @@ export function resolveV3Turn(
   const hadLiveOpposition =
     (exec.presentActorsCount ?? 0) > 0 &&
     contract.feasibility !== 'NO_TARGET_PRESENT' &&
-    contract.feasibility !== 'SELF_TARGETED';
+    contract.feasibility !== 'SELF_TARGETED' &&
+    contract.feasibility !== 'AMBIGUOUS_INTENT';
 
-  if (contract.feasibility === 'SELF_TARGETED') {
+  if (contract.feasibility === 'AMBIGUOUS_INTENT') {
+    // Pure flavor / ambiguous beat deals zero vitality damage
+  } else if (contract.feasibility === 'SELF_TARGETED') {
     const selfDmg = exec.roll <= 15 ? 60 : exec.roll <= 50 ? 45 : 35;
     vitalityDelta = -selfDmg;
     causeOfDeath = `Self-inflicted fatal trauma in ${activeNode.name}`;
     mutations.push(`Self-Inflicted Trauma (-${selfDmg} VIT): no enemy harmed, no progress gained.`);
-  } else if (contract.primitive === 'FORCE_COMBAT' && hadLiveOpposition) {
+  } else if (contract.primitive === 'FORCE_COMBAT' && hadLiveOpposition && !targetWasCaptive) {
     if (exec.tier === 'CRITICAL_FAIL') {
       vitalityDelta = -35;
       causeOfDeath = `Cut down in ${activeNode.name} during a botched firefight`;

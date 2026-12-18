@@ -254,7 +254,8 @@ export type FeasibilityStatus =
   | 'NO_TARGET_PRESENT'
   | 'SELF_TARGETED'
   | 'MISSING_PROOF'
-  | 'UNARMED_WARNING';
+  | 'UNARMED_WARNING'
+  | 'AMBIGUOUS_INTENT';
 
 export interface BoundSlots {
   agent: 'PLAYER';
@@ -270,6 +271,7 @@ export interface BoundSlots {
     nonLethal: boolean;
     stealthy: boolean;
     stayInRoom: boolean;
+    selfTalk?: boolean;
   };
 }
 

@@ -1,99 +1,59 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Play,
   Plus,
   Settings,
-  Skull,
   Trash2,
   X,
 } from 'lucide-react';
-import type {
-  AppSettings,
-  CampaignState,
-  CharacterProfile,
-  DiceMode,
-  GraveyardRecord,
-  PaletteId,
-  ParsedActionPlan,
-  RulesetConfig,
-  TurnLogEntry,
-  WorldPreset,
-  WoundEntry,
-} from './types/game';
+import type { AppSettings, PaletteId } from './types/game';
 import {
   DEFAULT_SETTINGS,
   clearActiveSession,
   deleteCampaign,
-  deleteCustomWorld,
   getAllCampaigns,
   getAllV3Campaigns,
-  getCustomRulesets,
-  getCustomWorlds,
-  getGraveyard,
-  getRoster,
   getSettings,
   loadActiveSession,
-  recordDeathInGraveyard,
   saveActiveSession,
-  saveCampaign,
-  saveCustomRuleset,
-  saveCustomWorld,
   saveSettings,
-  saveToRoster,
   saveV3Campaign,
   type ActiveSessionRecord,
 } from './storage/db';
-import type { ParsedVaultResult } from './storage/importers';
 import { sfx } from './audio/sfx';
-import { createNewCampaign, sanitizeCampaignInventory } from './engine/worldGenerator';
-import {
-  migrateLegacySkills,
-  migrateLegacyVitality,
-  normalizeStartingVitality,
-} from './engine/scaleMigration';
-import {
-  buildTaggedInventory,
-  ensureNpcStateMachine,
-  hydrateLocationObjects,
-  sanitizeNoOrPlaceholder,
-} from './engine/entityAndItemState';
-import { parseFreeformAction } from './engine/intentParser';
-import {
-  appendLogEntry,
-  commitResolvedTurn,
-  injectWorldEvent,
-  resolvePhysicalD100Roll,
-  rollForPlan,
-  undoLastTurn,
-  type RolledDicePreview,
-} from './engine/codeBrain';
-import { webLlmNarrator } from './ai/webLlmNarrator';
-import {
-  ARCHETYPE_TEMPLATES,
-  BUILT_IN_FLAWS,
-  BUILT_IN_WORLDS,
-  RANDOM_CHARACTER_POOL,
-} from './worlds/builtInWorlds';
-import { BUILT_IN_RULESETS } from './rulesets/builtInRulesets';
-import { CampaignWizard, type WizardLaunchPayload } from './components/CampaignWizard';
-import { WorldForgeScreen } from './components/WorldForgeScreen';
-import { PlayScreen } from './components/PlayScreen';
-import { DiceTray } from './components/DiceTray';
-import { SettingsModal } from './components/SettingsModal';
-import { GraveyardModal } from './components/GraveyardModal';
 import { V3PlayView } from './components/V3PlayView';
+import { CampaignForgeModal } from './components/CampaignForgeModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { DevBrainModal } from './components/DevBrainModal';
+import { SettingsAndVaultPanel } from './components/SettingsAndVaultPanel';
 import {
-  V3_ARCHETYPES,
   createV3Campaign,
-  type V3Archetype,
+  type CreateV3CampaignParams,
   type V3CampaignState,
 } from './sim/v3Campaign';
-import { WORLD_CARTRIDGE_LIST, getWorldCartridge } from './sim/cartridges';
+import { getWorldCartridge } from './sim/cartridges';
+import { compileCustomWorldBlueprint } from './sim/worldBlueprints';
+import type { CustomWorldConfig } from './sim/types';
 import type { PreRollContract } from './sim/actionCompiler';
 
-type AppScreen = 'title' | 'wizard' | 'forging' | 'playing' | 'playing-v3';
+type AppScreen = 'title' | 'playing-v3';
+
+interface LegacySlotSummary {
+  name: string;
+  worldName: string;
+}
+
+/** Format currency cleanly: "$80", "¢80", "£80" vs "80 GP", "80 R" */
+function formatCurrency(amount: number, symbol: string): string {
+  const absStr = Math.abs(amount).toLocaleString();
+  const trimmed = (symbol || '¢').trim();
+  const isMultiOrAlpha = trimmed.length > 1 || /^[a-zA-Z]+$/.test(trimmed);
+  const sign = amount < 0 ? '-' : '';
+  return isMultiOrAlpha
+    ? `${sign}${absStr} ${trimmed.toUpperCase()}`
+    : `${sign}${trimmed}${absStr}`;
+}
 
 /** Migrate any legacy palette names seamlessly to the 5 offline palettes */
 function normalizePalette(raw: string | undefined): PaletteId {
@@ -104,7 +64,7 @@ function normalizePalette(raw: string | undefined): PaletteId {
   return 'noir-slate';
 }
 
-/** Strict runtime schema guard so pre-Pass-1 or corrupted v3 saves never crash boot */
+/** Strict runtime schema guard so corrupted saves never crash boot */
 function isSafeV3Campaign(raw: unknown): raw is V3CampaignState {
   if (!raw || typeof raw !== 'object') return false;
   const c = raw as Partial<V3CampaignState>;
@@ -137,141 +97,65 @@ function sanitizePendingContract(raw: unknown): PreRollContract | null {
   return pc as PreRollContract;
 }
 
-/** Backwards-compatible migration for any earlier v2 campaigns stored in IndexedDB */
-function normalizeCampaign(raw: CampaignState): CampaignState {
-  const wounds: WoundEntry[] = (raw.wounds ?? []).map((w) =>
-    typeof w === 'string'
-      ? { code: 'GRAZED', label: w, severity: 'minor', turnInflicted: raw.turn }
-      : w
-  );
-
-  const locations = (raw.locations ?? []).map((loc, idx) => ({
-    ...loc,
-    noise: loc.noise ?? 'QUIET',
-    distance: loc.distance ?? 'MID',
-    exitStatus:
-      loc.exitStatus ??
-      Object.fromEntries((loc.connections ?? []).map((cid) => [cid, 'CLEAR' as const])),
-    bloodTrail: loc.bloodTrail ?? false,
-    cover: (loc.cover ?? []).map((c, cIdx) => sanitizeNoOrPlaceholder(c, idx + cIdx)),
-    hazards: (loc.hazards ?? []).map((h, hIdx) => sanitizeNoOrPlaceholder(h, idx + hIdx)),
-    droppedLoot: loc.droppedLoot ?? [],
-    npcs: (loc.npcs ?? []).map((npc) => {
-      const seen = npc.encountered ?? (loc.visited || npc.status !== 'ACTIVE');
-      const isMonster = npc.entityType === 'MONSTER';
-      return ensureNpcStateMachine({
-        ...npc,
-        entityType: npc.entityType ?? 'NPC',
-        status: npc.status ?? (npc.alive ? 'ACTIVE' : 'DEAD'),
-        calmTell: npc.calmTell ?? 'watches the room quietly',
-        panicOrCombatTell: npc.panicOrCombatTell ?? 'moves sharply behind cover',
-        encountered: seen,
-        heardRumor: npc.heardRumor ?? false,
-        lastKnownRoomName: npc.lastKnownRoomName ?? (loc.visited ? loc.name : undefined),
-        discoveredFacts:
-          npc.discoveredFacts ??
-          (seen
-            ? [
-                isMonster
-                  ? `Observed trait: ${npc.traits?.[0] ?? npc.gear}`
-                  : `Spotted carrying: ${npc.gear}`,
-              ]
-            : []),
-        dropEvidence: npc.dropEvidence ?? {
-          title: 'Folded Patrol Note',
-          detail: 'Marks a patrol gap along the adjoining lane.',
-          itemType: 'note' as const,
-        },
-      });
-    }),
-  }));
-
-  locations.forEach((loc, idx) => {
-    loc.objects = hydrateLocationObjects(loc, locations, (raw.seed ?? 0) + idx);
-  });
-
-  const { inventory: cleanedInventory } = sanitizeCampaignInventory(raw);
-  const taggedInventory = buildTaggedInventory(cleanedInventory, raw.taggedInventory);
-  const { skills: migratedSkills } = migrateLegacySkills(raw.character?.skills);
-  const migratedVit = migrateLegacyVitality(raw.vitality, raw.maxVitality);
-  const normalizedStartingVit = normalizeStartingVitality(raw.ruleset?.startingVitality);
-
-  return {
-    ...raw,
-    character: {
-      ...raw.character,
-      skills: migratedSkills,
-    },
-    ruleset: {
-      ...raw.ruleset,
-      diceSystem: 'd100',
-      startingVitality: normalizedStartingVit,
-    },
-    vitality: migratedVit.vitality,
-    maxVitality: migratedVit.maxVitality,
-    locations,
-    wounds,
-    supplies: raw.supplies ?? 3,
-    ammo: raw.ammo ?? 6,
-    inventory: cleanedInventory,
-    taggedInventory,
-    combatState: raw.combatState ?? 'EXPLORATION',
-    playerCover: raw.playerCover ?? 'SOLID_COVER',
-    looseEnds: raw.looseEnds ?? [],
-    customEvents: raw.customEvents ?? [],
-    undoStack: raw.undoStack ?? [],
-    undoLocked: raw.undoLocked ?? false,
-  };
-}
-
 function tierBadgeClass(tier: 'STREET' | 'CREW' | 'EMPIRE'): string {
   if (tier === 'EMPIRE') return 'bg-amber-500/20 text-amber-300 border-amber-400/50';
   if (tier === 'CREW') return 'bg-cyan-500/20 text-cyan-300 border-cyan-400/50';
   return 'bg-amber-600/20 text-amber-200 border-amber-500/40';
 }
 
+function extractLegacySlots(
+  rawLegacy: Array<{
+    slotId?: unknown;
+    character?: { name?: unknown };
+    world?: { name?: unknown };
+  }>
+): Record<1 | 2 | 3, LegacySlotSummary | null> {
+  const result: Record<1 | 2 | 3, LegacySlotSummary | null> = {
+    1: null,
+    2: null,
+    3: null,
+  };
+  for (const item of rawLegacy) {
+    if (item && (item.slotId === 1 || item.slotId === 2 || item.slotId === 3)) {
+      result[item.slotId] = {
+        name:
+          typeof item.character?.name === 'string' && item.character.name.trim()
+            ? item.character.name.trim()
+            : 'Legacy Operative',
+        worldName:
+          typeof item.world?.name === 'string' && item.world.name.trim()
+            ? item.world.name.trim()
+            : 'Legacy World',
+      };
+    }
+  }
+  return result;
+}
+
 function AppCore() {
   const [screen, setScreen] = useState<AppScreen>('title');
   const [hydrated, setHydrated] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
-  const [campaigns, setCampaigns] = useState<CampaignState[]>([]);
-  const [roster, setRoster] = useState<CharacterProfile[]>([]);
-  const [graveyard, setGraveyard] = useState<GraveyardRecord[]>([]);
-  const [customWorlds, setCustomWorlds] = useState<WorldPreset[]>([]);
-  const [customRulesets, setCustomRulesets] = useState<RulesetConfig[]>([]);
 
-  const [preferredSlot, setPreferredSlot] = useState<1 | 2 | 3 | undefined>(undefined);
-  const [activeCampaign, setActiveCampaign] = useState<CampaignState | null>(null);
   const [v3Campaigns, setV3Campaigns] = useState<V3CampaignState[]>([]);
+  const [legacyV2Slots, setLegacyV2Slots] = useState<Record<1 | 2 | 3, LegacySlotSummary | null>>({
+    1: null,
+    2: null,
+    3: null,
+  });
   const [activeV3Campaign, setActiveV3Campaign] = useState<V3CampaignState | null>(null);
   const [resumedSession, setResumedSession] = useState<ActiveSessionRecord | null>(null);
 
-  // Title Screen Modals (New Campaign, Continue Campaign, Secret Dev Brain)
-  const [v3ModalOpen, setV3ModalOpen] = useState(false);
+  // Modals (Campaign Forge, Continue Campaign, Settings, Secret Dev Console)
+  const [forgeModalOpen, setForgeModalOpen] = useState(false);
   const [continueModalOpen, setContinueModalOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [devBrainOpen, setDevBrainOpen] = useState(false);
 
-  const [v3DraftSlot, setV3DraftSlot] = useState<1 | 2 | 3>(1);
-  const [v3DraftCartridgeId, setV3DraftCartridgeId] = useState<string>(
-    WORLD_CARTRIDGE_LIST[0]?.id ?? 'iron_meridian'
-  );
-  const [v3DraftName, setV3DraftName] = useState<string>('Vex Calder');
-  const [v3DraftArchetype, setV3DraftArchetype] = useState<V3Archetype>('Infiltrator');
-  const [v3DraftSeed, setV3DraftSeed] = useState<string>('');
+  const [draftSlot, setDraftSlot] = useState<1 | 2 | 3>(1);
 
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [graveyardOpen, setGraveyardOpen] = useState(false);
-
-  // Interactive Dice Tray & Tactical Alert state (Legacy v2)
-  const [pendingPlan, setPendingPlan] = useState<ParsedActionPlan | null>(null);
-  const [rolledPreview, setRolledPreview] = useState<RolledDicePreview | null>(null);
-  const [, setDevilBargainAccepted] = useState(false);
-  const [tacticalAlert, setTacticalAlert] = useState<string | null>(null);
-  const [isNarrating, setIsNarrating] = useState(false);
-
-  // Single-run guard for cold-boot resume + 7-tap timestamps for hidden Dev Brain Console
-  const hasBootedRef = useRef(false);
-  const v3TapTimesRef = useRef<number[]>([]);
+  // 7-tap timestamps for hidden Dev Console
+  const badgeTapTimesRef = useRef<number[]>([]);
 
   // Sync palette to documentElement and audio settings to Web Audio engine
   useEffect(() => {
@@ -281,53 +165,35 @@ function AppCore() {
 
   // Mirror game state machine to body dataset
   useEffect(() => {
-    document.body.dataset.state =
-      screen === 'playing' || screen === 'playing-v3'
-        ? 'playing'
-        : screen === 'forging'
-          ? 'forging'
-          : 'title';
+    document.body.dataset.state = screen === 'playing-v3' ? 'playing' : 'title';
   }, [screen]);
 
-  // Initial IndexedDB hydration + guarded Zero-Reset Cold Boot Session Resume (runs once)
+  // Escape key closes Settings modal cleanly
   useEffect(() => {
-    if (hasBootedRef.current) return;
-    hasBootedRef.current = true;
+    if (!settingsOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSettingsOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [settingsOpen]);
+
+  // Initial IndexedDB hydration + guarded Zero-Reset Cold Boot Session Resume
+  useEffect(() => {
     let mounted = true;
 
     (async () => {
       try {
-        const [
-          loadedSettings,
-          loadedCampaigns,
-          loadedV3Raw,
-          loadedRoster,
-          loadedGraveyard,
-          loadedWorlds,
-          loadedRulesets,
-        ] = await Promise.all([
+        const [loadedSettings, loadedLegacyRaw, loadedV3Raw] = await Promise.all([
           getSettings(),
           getAllCampaigns(),
           getAllV3Campaigns(),
-          getRoster(),
-          getGraveyard(),
-          getCustomWorlds(),
-          getCustomRulesets(),
         ]);
 
         if (!mounted) return;
 
         const safeV3Campaigns = (loadedV3Raw ?? []).filter(isSafeV3Campaign);
-        const migratedCampaigns = (loadedCampaigns ?? []).map((rawCamp) => {
-          const cleaned = normalizeCampaign(rawCamp);
-          const invCheck = sanitizeCampaignInventory(rawCamp);
-          const skillCheck = migrateLegacySkills(rawCamp.character?.skills);
-          const vitCheck = migrateLegacyVitality(rawCamp.vitality, rawCamp.maxVitality);
-          if (invCheck.changed || skillCheck.migrated || vitCheck.migrated) {
-            void saveCampaign(cleaned);
-          }
-          return cleaned;
-        });
+        const safeLegacy = extractLegacySlots(loadedLegacyRaw ?? []);
 
         const safeModelId =
           loadedSettings.localAiModel === 'Llama-3.2-1B-Instruct-q4f16_1-MLC' ||
@@ -338,22 +204,17 @@ function AppCore() {
         setSettings({
           ...DEFAULT_SETTINGS,
           ...loadedSettings,
-          instantRoll: false,
+          instantRoll: loadedSettings.instantRoll === true,
           diceMode: loadedSettings.diceMode === 'physical' ? 'physical' : 'virtual-3d',
           devilsBargainsEnabled: loadedSettings.devilsBargainsEnabled === true,
           showBrainTrace: loadedSettings.showBrainTrace === true,
           palette: normalizePalette(loadedSettings.palette),
           localAiModel: safeModelId,
         });
-        setCampaigns(migratedCampaigns);
         setV3Campaigns(safeV3Campaigns);
-        setRoster(loadedRoster);
-        setGraveyard(loadedGraveyard);
-        setCustomWorlds(loadedWorlds);
-        setCustomRulesets(loadedRulesets);
+        setLegacyV2Slots(safeLegacy);
 
-        // Guarded Cold-Boot Session Resume: validate schema before restoring!
-        let restoredFromSession = false;
+        // Guarded Cold-Boot Session Resume (V4/v3 saves only; clear stale legacy v2 sessions)
         try {
           const savedSession = loadActiveSession();
           if (savedSession && savedSession.activeSlotId) {
@@ -369,61 +230,16 @@ function AppCore() {
                 setActiveV3Campaign(matchV3);
                 setResumedSession(safeSession);
                 setScreen('playing-v3');
-                restoredFromSession = true;
               } else {
                 clearActiveSession();
               }
             } else {
-              const matchV2 = migratedCampaigns.find(
-                (c) => c.slotId === savedSession.activeSlotId
-              );
-              if (matchV2) {
-                setActiveCampaign(matchV2);
-                setResumedSession(savedSession);
-                setScreen('playing');
-                restoredFromSession = true;
-              } else {
-                clearActiveSession();
-              }
+              // Legacy v2 session record — do not attempt to load
+              clearActiveSession();
             }
           }
         } catch {
           clearActiveSession();
-        }
-
-        if (!restoredFromSession) {
-          const params = new URLSearchParams(window.location.search);
-          if (params.get('autostart') === '1') {
-            if (migratedCampaigns.length > 0) {
-              setActiveCampaign(migratedCampaigns[0]);
-              setScreen('playing');
-            } else {
-              const tpl = ARCHETYPE_TEMPLATES[0];
-              const autoChar: CharacterProfile = {
-                id: `char-auto-${Date.now()}`,
-                name: 'Maren Vance',
-                role: tpl.role,
-                goal: RANDOM_CHARACTER_POOL.goals[0],
-                perk: tpl.perk,
-                flaw: BUILT_IN_FLAWS[0],
-                skills: { ...tpl.skills },
-                avatar: { ...tpl.suggestedAvatar },
-                campaignsSurvived: 0,
-                createdAt: Date.now(),
-              };
-              const fresh = createNewCampaign({
-                slotId: 1,
-                playMode: 'visual',
-                character: autoChar,
-                world: BUILT_IN_WORLDS[0],
-                ruleset: BUILT_IN_RULESETS[0],
-                seed: 7742,
-                legacyRecords: loadedGraveyard,
-              });
-              setActiveCampaign(fresh);
-              setScreen('playing');
-            }
-          }
         }
       } catch {
         clearActiveSession();
@@ -441,20 +257,12 @@ function AppCore() {
 
   const refreshPersistence = useCallback(async () => {
     try {
-      const [c, v3c, r, g, w, rs] = await Promise.all([
+      const [legacyRaw, v3c] = await Promise.all([
         getAllCampaigns(),
         getAllV3Campaigns(),
-        getRoster(),
-        getGraveyard(),
-        getCustomWorlds(),
-        getCustomRulesets(),
       ]);
-      setCampaigns(c.map(normalizeCampaign));
-      setV3Campaigns(v3c.filter(isSafeV3Campaign));
-      setRoster(r);
-      setGraveyard(g);
-      setCustomWorlds(w);
-      setCustomRulesets(rs);
+      setLegacyV2Slots(extractLegacySlots(legacyRaw ?? []));
+      setV3Campaigns((v3c ?? []).filter(isSafeV3Campaign));
     } catch {
       // Keep current in-memory state if IndexedDB refresh transiently fails
     }
@@ -464,19 +272,16 @@ function AppCore() {
     clearActiveSession();
     setResumedSession(null);
     setActiveV3Campaign(null);
-    setActiveCampaign(null);
-    setPendingPlan(null);
-    setRolledPreview(null);
     setScreen('title');
   }, []);
 
-  const handleV3BadgeTap = () => {
+  const handleVersionBadgeTap = () => {
     const now = Date.now();
-    const recent = v3TapTimesRef.current.filter((t) => now - t <= 4000);
+    const recent = badgeTapTimesRef.current.filter((t) => now - t <= 4000);
     recent.push(now);
-    v3TapTimesRef.current = recent;
+    badgeTapTimesRef.current = recent;
     if (recent.length >= 7) {
-      v3TapTimesRef.current = [];
+      badgeTapTimesRef.current = [];
       sfx.playChime();
       setDevBrainOpen(true);
     } else {
@@ -489,84 +294,53 @@ function AppCore() {
     await saveSettings(next);
   };
 
-  const handleImportVaultAsset = async (
-    result: Extract<ParsedVaultResult, { ok: true }>
-  ) => {
-    if (result.kind === 'character') {
-      await saveToRoster(result.data);
-    } else if (result.kind === 'world') {
-      await saveCustomWorld(result.data);
-    } else if (result.kind === 'ruleset') {
-      await saveCustomRuleset(result.data);
-    } else if (result.kind === 'save') {
-      const normalized = normalizeCampaign(result.data);
-      await saveCampaign(normalized);
-      setActiveCampaign(normalized);
-      setScreen('playing');
-    }
-    await refreshPersistence();
-  };
-
-  const handleStartNewLegacyV2 = (slot?: 1 | 2 | 3) => {
-    setV3ModalOpen(false);
-    setContinueModalOpen(false);
-    setPreferredSlot(slot);
-    setTacticalAlert(null);
-    setPendingPlan(null);
-    setRolledPreview(null);
-    setScreen('wizard');
-  };
-
-  const handleContinueCampaign = (campaign: CampaignState) => {
-    const normalized = normalizeCampaign(campaign);
-    setContinueModalOpen(false);
-    setActiveCampaign(normalized);
-    setTacticalAlert(null);
-    setPendingPlan(null);
-    setRolledPreview(null);
-    saveActiveSession({
-      activeSlotId: normalized.slotId,
-      version: 2,
-      activeSubTab: 'play',
-      draftInput: '',
-      pendingContract: null,
-      updatedAt: Date.now(),
-    });
-    setScreen('playing');
-  };
-
   const handleDeleteSlot = async (slotId: 1 | 2 | 3) => {
     const curSession = loadActiveSession();
     if (curSession?.activeSlotId === slotId) {
       clearActiveSession();
     }
+    if (activeV3Campaign?.slotId === slotId) {
+      setActiveV3Campaign(null);
+      setScreen('title');
+    }
     await deleteCampaign(slotId);
     await refreshPersistence();
+    sfx.playClick(0.92);
   };
 
-  const openNewV3Launcher = (slot?: 1 | 2 | 3) => {
-    const occupied = new Set([
-      ...campaigns.map((c) => c.slotId),
-      ...v3Campaigns.map((c) => c.slotId),
-    ]);
-    const defaultSlot: 1 | 2 | 3 =
-      slot ??
-      ([1, 2, 3].find((s) => !occupied.has(s as 1 | 2 | 3)) as 1 | 2 | 3 | undefined) ??
-      1;
-    setV3DraftSlot(defaultSlot);
+  const findOpenSlot = useCallback(
+    (preferred?: 1 | 2 | 3): 1 | 2 | 3 => {
+      if (preferred) return preferred;
+      const occupied = new Set<number>(v3Campaigns.map((c) => c.slotId));
+      for (const s of [1, 2, 3] as const) {
+        if (legacyV2Slots[s]) occupied.add(s);
+      }
+      return (
+        ([1, 2, 3].find((s) => !occupied.has(s)) as 1 | 2 | 3 | undefined) ?? 1
+      );
+    },
+    [v3Campaigns, legacyV2Slots]
+  );
+
+  const openNewCampaignForge = (slot?: 1 | 2 | 3) => {
+    setDraftSlot(findOpenSlot(slot));
     setContinueModalOpen(false);
-    setV3ModalOpen(true);
+    setForgeModalOpen(true);
     sfx.playClick(1.06);
   };
 
-  const handleLaunchV3Campaign = async () => {
-    const fresh = createV3Campaign({
-      slotId: v3DraftSlot,
-      cartridgeId: v3DraftCartridgeId,
-      playerName: v3DraftName,
-      archetype: v3DraftArchetype,
-      seed: v3DraftSeed,
-    });
+  const handleLaunchV3Campaign = async (params: CreateV3CampaignParams) => {
+    const fresh = createV3Campaign(params);
+
+    // Guarantee at least 1 tick of initial world tension even when SLOW clocks pre-sim to 0/x
+    if (
+      fresh.world.clocks.length > 0 &&
+      fresh.world.clocks.every((c) => c.current === 0)
+    ) {
+      const leadClock = fresh.world.clocks[0];
+      leadClock.current = Math.min(Math.max(1, leadClock.max - 2), 1);
+    }
+
     await saveV3Campaign(fresh);
     saveActiveSession({
       activeSlotId: fresh.slotId,
@@ -578,7 +352,8 @@ function AppCore() {
     });
     setActiveV3Campaign(fresh);
     setResumedSession(null);
-    setV3ModalOpen(false);
+    setForgeModalOpen(false);
+    setSettingsOpen(false);
     await refreshPersistence();
     sfx.playChime();
     setScreen('playing-v3');
@@ -615,281 +390,55 @@ function AppCore() {
     setScreen('title');
   }, [refreshPersistence]);
 
-  const handleDeleteCustomWorld = async (worldId: string) => {
-    const deleted = await deleteCustomWorld(worldId);
-    if (deleted) {
-      await refreshPersistence();
-    }
-  };
-
-  const handleWizardLaunch = async (payload: WizardLaunchPayload) => {
-    const forged = createNewCampaign({
-      slotId: payload.slotId,
-      playMode: payload.playMode,
-      character: payload.character,
-      world: payload.world,
-      ruleset: payload.ruleset,
-      legacyRecords: graveyard,
-    });
-
-    await saveCampaign(forged);
-    await saveToRoster(payload.character);
-    if (payload.saveCustomWorld) {
-      await saveCustomWorld(payload.world);
-    }
-    if (payload.saveCustomRuleset) {
-      await saveCustomRuleset(payload.ruleset);
-    }
-    if (payload.ruleset.isCustom) {
-      const nextSettings: AppSettings = {
-        ...settings,
-        devilsBargainsEnabled: Boolean(payload.ruleset.devilsBargains),
-      };
-      setSettings(nextSettings);
-      await saveSettings(nextSettings);
-    }
-
-    setActiveCampaign(forged);
-    setTacticalAlert(null);
-    setPendingPlan(null);
-    setRolledPreview(null);
+  const handleImportV4Save = async (imported: V3CampaignState) => {
+    if (!isSafeV3Campaign(imported)) return;
+    await saveV3Campaign(imported);
+    await refreshPersistence();
+    setActiveV3Campaign(imported);
+    setResumedSession(null);
     saveActiveSession({
-      activeSlotId: forged.slotId,
-      version: 2,
+      activeSlotId: imported.slotId,
+      version: 3,
       activeSubTab: 'play',
       draftInput: '',
       pendingContract: null,
       updatedAt: Date.now(),
     });
-    await refreshPersistence();
-    setScreen('forging');
+    setSettingsOpen(false);
+    sfx.playChime();
+    setScreen('playing-v3');
   };
 
-  // Legacy v2 turn finalizer
-  const finalizeAndNarrateTurn = async (
-    plan: ParsedActionPlan,
-    roll?: RolledDicePreview['roll'],
-    acceptDevilsBargain = false
-  ) => {
-    if (!activeCampaign) return;
-
-    const bargainsAllowed = settings.devilsBargainsEnabled === true;
-    const canApplyBargain = Boolean(
-      acceptDevilsBargain === true &&
-        bargainsAllowed &&
-        roll &&
-        (roll.tier === 'failure' || roll.tier === 'critical-failure')
-    );
-
-    setIsNarrating(true);
-    const { nextCampaign, factCard, graveyardRecord, soundCue, escalationDeltas } =
-      commitResolvedTurn({
-        campaign: activeCampaign,
-        plan,
-        roll,
-        acceptDevilsBargain: canApplyBargain,
-        allowDevilsBargains: bargainsAllowed,
-      });
-
-    const effectiveModel = settings.localAiEnabled ? settings.localAiModel : 'none';
-    const { narrative, source } = await webLlmNarrator.narrateTurn(
-      factCard,
-      nextCampaign,
-      effectiveModel,
-      plan.rawInput
-    );
-
-    const activeLoc =
-      nextCampaign.locations.find((l) => l.id === nextCampaign.currentLocationId) ??
-      nextCampaign.locations[0];
-
-    const finalRoll =
-      roll && canApplyBargain
-        ? {
-            ...roll,
-            tier: 'mixed' as const,
-            devilsBargainUsed: true,
-            summary: `${roll.summary.replace(/\s*·\s*(?:CRIT FAIL|MISS(?:\s*·\s*CRIT FAIL)?)$/, '')} · MIXED (Devil's Bargain)`,
-          }
-        : roll;
-
-    const deltas: string[] = [];
-    if (factCard.devilsBargainCost) deltas.push(`Devil's Bargain (${factCard.devilsBargainCost})`);
-    if (factCard.woundDelta) deltas.push(`Wound: ${factCard.woundDelta}`);
-    if (factCard.evidenceDropped) deltas.push(`Evidence: ${factCard.evidenceDropped.split(':')[0]}`);
-    for (const esc of escalationDeltas) {
-      deltas.push(esc);
-    }
-    if (factCard.offscreenEvent && !escalationDeltas.includes(factCard.offscreenEvent)) {
-      deltas.push(factCard.offscreenEvent);
-    }
-    if (nextCampaign.vitality !== activeCampaign.vitality) {
-      const diff = nextCampaign.vitality - activeCampaign.vitality;
-      deltas.push(`${diff > 0 ? `+${diff}` : diff} ${nextCampaign.ruleset.primaryMeterLabel}`);
-    }
-    if (nextCampaign.secondaryMeter !== activeCampaign.secondaryMeter) {
-      const diff = nextCampaign.secondaryMeter - activeCampaign.secondaryMeter;
-      deltas.push(`${diff > 0 ? `+${diff}` : diff} ${nextCampaign.ruleset.secondaryMeterLabel}`);
-    }
-    if (nextCampaign.currentLocationId !== activeCampaign.currentLocationId) {
-      deltas.push(`Moved to ${activeLoc.name}`);
-    }
-    if (!plan.requiresRoll && deltas.length === 0) {
-      deltas.push('Zero-risk action');
-    }
-
-    const logEntry: TurnLogEntry = {
-      id: `turn-${nextCampaign.turn}-${Date.now()}`,
-      turn: nextCampaign.turn,
-      locationId: activeLoc.id,
-      locationName: activeLoc.name,
-      playerInput: plan.rawInput,
-      narrative,
-      narratorSource: source,
-      roll: finalRoll,
-      deltas,
-      brainTrace: factCard.brainTrace,
-      timestamp: Date.now(),
-    };
-
-    const committed = appendLogEntry(nextCampaign, logEntry);
-
-    if (soundCue === 'chime') {
-      sfx.playChime();
-    } else if (soundCue === 'danger') {
-      sfx.playDangerPulse();
-    }
-
-    setPendingPlan(null);
-    setRolledPreview(null);
-    setDevilBargainAccepted(false);
-    setIsNarrating(false);
-    setActiveCampaign(committed);
-
-    await saveCampaign(committed);
-    if (graveyardRecord) {
-      await recordDeathInGraveyard(graveyardRecord);
-    }
-    await refreshPersistence();
-  };
-
-  const handleSubmitFreeform = async (
-    input: string,
-    explicitTargetLocationId?: string
-  ) => {
-    if (!activeCampaign) return;
-    setTacticalAlert(null);
-    setDevilBargainAccepted(false);
-
-    const plan = parseFreeformAction(input, activeCampaign, explicitTargetLocationId);
-
-    if (plan.rejected) {
-      sfx.playDangerPulse();
-      setTacticalAlert(
-        plan.tacticalBlock ?? plan.rejectionReason ?? 'That action is not possible here.'
-      );
-      return;
-    }
-
-    if (!plan.requiresRoll) {
-      await finalizeAndNarrateTurn(plan, undefined, false);
-      return;
-    }
-
-    sfx.playClick(1.08);
-    setDevilBargainAccepted(false);
-    setPendingPlan(plan);
-    setRolledPreview(null);
-  };
-
-  const handleRollDice = () => {
-    if (!pendingPlan || !activeCampaign) return;
-    setDevilBargainAccepted(false);
-    const preview = rollForPlan(
-      pendingPlan,
-      activeCampaign,
-      Math.random,
-      settings.devilsBargainsEnabled === true
-    );
-    setRolledPreview(preview);
-  };
-
-  const handleSubmitPhysicalRoll = (rawValue: number) => {
-    if (!pendingPlan || !activeCampaign) return;
-    const res = resolvePhysicalD100Roll(
-      pendingPlan,
-      activeCampaign,
-      rawValue,
-      settings.devilsBargainsEnabled === true
-    );
-    if (!res.ok) return;
-    setDevilBargainAccepted(false);
-    setRolledPreview(res.preview);
-  };
-
-  const handleChangeDiceMode = (mode: DiceMode) => {
-    void handleUpdateSettings({ ...settings, diceMode: mode });
-  };
-
-  const handleResolveTrayChoice = async (acceptDevilsBargain: boolean) => {
-    if (!pendingPlan || !rolledPreview) return;
-    const explicitlyAccepted = Boolean(
-      acceptDevilsBargain === true &&
-        settings.devilsBargainsEnabled === true &&
-        (rolledPreview.roll.tier === 'failure' ||
-          rolledPreview.roll.tier === 'critical-failure') &&
-        rolledPreview.offersDevilsBargain
-    );
-    setDevilBargainAccepted(explicitlyAccepted);
-    await finalizeAndNarrateTurn(pendingPlan, rolledPreview.roll, explicitlyAccepted);
-  };
-
-  const handleUndoTurn = async () => {
-    if (!activeCampaign) return;
-    const restored = undoLastTurn(activeCampaign);
-    if (!restored) return;
-    setActiveCampaign(restored);
-    setTacticalAlert(null);
-    await saveCampaign(restored);
-    await refreshPersistence();
-  };
-
-  const handleDropItem = async (itemIndex: number) => {
-    if (!activeCampaign) return;
-    const nextInv = activeCampaign.inventory.filter((_, idx) => idx !== itemIndex);
-    const updated: CampaignState = {
-      ...activeCampaign,
-      inventory: nextInv,
-      taggedInventory: buildTaggedInventory(nextInv, activeCampaign.taggedInventory),
-    };
-    setActiveCampaign(updated);
-    await saveCampaign(updated);
-    await refreshPersistence();
-  };
-
-  const handleInjectWorldEvent = async (eventText: string) => {
-    if (!activeCampaign) return;
-    const updated = injectWorldEvent(activeCampaign, eventText);
-    setActiveCampaign(updated);
-    await saveCampaign(updated);
-    await refreshPersistence();
-  };
-
-  const handleTogglePlayMode = async () => {
-    if (!activeCampaign) return;
-    const updated: CampaignState = {
-      ...activeCampaign,
-      playMode: activeCampaign.playMode === 'visual' ? 'text' : 'visual',
-    };
-    setActiveCampaign(updated);
-    await saveCampaign(updated);
-    await refreshPersistence();
+  const handleLaunchCustomBlueprint = (config: CustomWorldConfig) => {
+    const slotId = findOpenSlot();
+    void handleLaunchV3Campaign({
+      slotId,
+      cartridgeId: config.baseBlueprintId,
+      customWorldConfig: config,
+      playerName: 'Maren Vance',
+      archetype: 'Infiltrator',
+    });
   };
 
   const activeSlotCount = ([1, 2, 3] as const).filter(
-    (s) =>
-      v3Campaigns.some((c) => c.slotId === s) || campaigns.some((c) => c.slotId === s)
+    (s) => v3Campaigns.some((c) => c.slotId === s) || Boolean(legacyV2Slots[s])
   ).length;
+
+  const occupiedSlots: Record<1 | 2 | 3, string | null> = { 1: null, 2: null, 3: null };
+  for (const s of [1, 2, 3] as const) {
+    const v3Save = v3Campaigns.find((c) => c.slotId === s);
+    if (v3Save) {
+      const cart = v3Save.customWorldConfig
+        ? compileCustomWorldBlueprint(v3Save.customWorldConfig)
+        : getWorldCartridge(v3Save.world.cartridgeId);
+      occupiedSlots[s] = `${v3Save.player.name} · ${cart.title}`;
+      continue;
+    }
+    const legacy = legacyV2Slots[s];
+    if (legacy) {
+      occupiedSlots[s] = `Incompatible Legacy Save (${legacy.name})`;
+    }
+  }
 
   if (!hydrated) {
     return (
@@ -906,31 +455,12 @@ function AppCore() {
     <>
       {screen === 'title' && (
         <div
-          className="relative min-h-screen w-full flex flex-col justify-between overflow-x-hidden"
+          className="relative min-h-screen w-full max-w-full flex flex-col justify-between overflow-x-hidden"
           style={{ backgroundColor: 'var(--pg-bg)', color: 'var(--pg-text)' }}
           data-testid="title-hero-screen"
         >
-          {/* Floating Top-Right Controls */}
+          {/* Floating Top-Right Settings Control */}
           <div className="w-full max-w-5xl mx-auto px-4 pt-4 flex items-center justify-end gap-2">
-            {graveyard.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  sfx.playClick(1.04);
-                  setGraveyardOpen(true);
-                }}
-                className="w-10 h-10 rounded-full border flex items-center justify-center cursor-pointer pg-surface-card pg-btn-tactile"
-                style={{
-                  backgroundColor: 'var(--pg-surface)',
-                  borderColor: 'var(--pg-border)',
-                  color: 'var(--pg-text-muted)',
-                }}
-                aria-label="Fallen Graveyard"
-                title={`Graveyard (${graveyard.length})`}
-              >
-                <Skull className="w-4 h-4" />
-              </button>
-            )}
             <button
               type="button"
               onClick={() => {
@@ -993,7 +523,7 @@ function AppCore() {
                 </div>
               </div>
 
-              {/* Wordmark + Interactive v3 Badge (7-tap opens DevBrainModal) */}
+              {/* Wordmark + Interactive V4 Badge (7-tap opens hidden Dev Console) */}
               <div className="flex items-center justify-center gap-2.5">
                 <h1
                   className="font-sans text-3xl sm:text-4xl font-bold tracking-tight"
@@ -1003,17 +533,17 @@ function AppCore() {
                 </h1>
                 <button
                   type="button"
-                  onClick={handleV3BadgeTap}
+                  onClick={handleVersionBadgeTap}
                   className="px-2 py-0.5 rounded-md border text-xs font-mono font-bold tracking-wider uppercase cursor-pointer pg-btn-tactile select-none"
                   style={{
                     backgroundColor: 'color-mix(in srgb, var(--pg-accent) 16%, var(--pg-surface))',
                     borderColor: 'color-mix(in srgb, var(--pg-accent) 55%, var(--pg-border))',
                     color: 'var(--pg-accent)',
                   }}
-                  title="Pocket Grimoire v3"
-                  data-testid="title-v3-badge"
+                  title="Pocket Grimoire V4"
+                  data-testid="title-v4-badge"
                 >
-                  v3
+                  V4
                 </button>
               </div>
 
@@ -1030,7 +560,7 @@ function AppCore() {
               <div className="mt-8 w-full max-w-xs flex flex-col gap-3">
                 <button
                   type="button"
-                  onClick={() => openNewV3Launcher()}
+                  onClick={() => openNewCampaignForge()}
                   className="w-full py-3.5 px-5 rounded-xl font-sans text-sm font-bold flex items-center justify-center gap-2 cursor-pointer pg-btn-tactile shadow-lg"
                   style={{
                     background:
@@ -1087,200 +617,16 @@ function AppCore() {
         </div>
       )}
 
-      {/* NEW CAMPAIGN MODAL */}
-      {v3ModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
-          data-testid="v3-launch-modal"
-          role="dialog"
-          aria-modal="true"
-          aria-label="New Campaign"
-        >
-          <div
-            className="w-full max-w-lg rounded-2xl border p-5 space-y-4 max-h-[90vh] overflow-y-auto pg-surface-card pg-animate-card-pop"
-            style={{
-              backgroundColor: 'var(--pg-surface)',
-              borderColor: 'color-mix(in srgb, var(--pg-accent) 55%, var(--pg-border))',
-              color: 'var(--pg-text)',
-            }}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <div
-                  className="text-[10px] font-mono uppercase tracking-widest"
-                  style={{ color: 'var(--pg-accent)' }}
-                >
-                  50-Tick Pre-Simulated History
-                </div>
-                <h2 className="font-sans text-lg font-bold tracking-tight">New Campaign</h2>
-              </div>
-              <button
-                type="button"
-                onClick={() => setV3ModalOpen(false)}
-                className="p-1.5 rounded-lg border cursor-pointer pg-btn-tactile"
-                style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
-                aria-label="Close modal"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      {/* STEPPED CAMPAIGN FORGE & CUSTOM WORLD BUILDER */}
+      <CampaignForgeModal
+        open={forgeModalOpen}
+        initialSlot={draftSlot}
+        occupiedSlots={occupiedSlots}
+        onClose={() => setForgeModalOpen(false)}
+        onLaunch={(params) => void handleLaunchV3Campaign(params)}
+      />
 
-            {/* Cartridge Picker */}
-            <div className="space-y-1.5">
-              <label
-                className="text-[11px] font-mono uppercase tracking-wider"
-                style={{ color: 'var(--pg-text-muted)' }}
-              >
-                World Cartridge
-              </label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {WORLD_CARTRIDGE_LIST.map((cart) => {
-                  const selected = v3DraftCartridgeId === cart.id;
-                  return (
-                    <button
-                      key={cart.id}
-                      type="button"
-                      onClick={() => setV3DraftCartridgeId(cart.id)}
-                      className="text-left rounded-xl border p-3 space-y-1 cursor-pointer pg-btn-tactile"
-                      style={{
-                        backgroundColor: selected ? 'var(--pg-accent)' : 'var(--pg-bg)',
-                        borderColor: selected ? 'var(--pg-accent)' : 'var(--pg-border)',
-                        color: selected ? '#0b0e13' : 'var(--pg-text)',
-                      }}
-                    >
-                      <div className="font-sans font-bold text-sm">{cart.title}</div>
-                      <div className="text-[10px] font-mono uppercase opacity-80">
-                        {cart.scopeMode.replace('_', ' ')}
-                      </div>
-                      <div className="text-[11px] opacity-85 leading-snug">{cart.tagline}</div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Name & Seed */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div className="space-y-1">
-                <label
-                  className="text-[11px] font-mono uppercase tracking-wider"
-                  style={{ color: 'var(--pg-text-muted)' }}
-                >
-                  Character Name
-                </label>
-                <input
-                  type="text"
-                  value={v3DraftName}
-                  onChange={(e) => setV3DraftName(e.target.value)}
-                  className="w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
-                  style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
-                  data-testid="v3-name-input"
-                />
-              </div>
-              <div className="space-y-1">
-                <label
-                  className="text-[11px] font-mono uppercase tracking-wider"
-                  style={{ color: 'var(--pg-text-muted)' }}
-                >
-                  Seed (Optional)
-                </label>
-                <input
-                  type="text"
-                  value={v3DraftSeed}
-                  onChange={(e) => setV3DraftSeed(e.target.value)}
-                  placeholder="Random if blank"
-                  className="w-full rounded-lg border px-3 py-2 text-sm font-mono focus:outline-none"
-                  style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
-                />
-              </div>
-            </div>
-
-            {/* Archetype Picker */}
-            <div className="space-y-1.5">
-              <label
-                className="text-[11px] font-mono uppercase tracking-wider"
-                style={{ color: 'var(--pg-text-muted)' }}
-              >
-                Archetype
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                {(Object.keys(V3_ARCHETYPES) as V3Archetype[]).map((arch) => {
-                  const selected = v3DraftArchetype === arch;
-                  return (
-                    <button
-                      key={arch}
-                      type="button"
-                      onClick={() => setV3DraftArchetype(arch)}
-                      className="text-left rounded-xl border p-2.5 cursor-pointer pg-btn-tactile"
-                      style={{
-                        backgroundColor: selected ? 'var(--pg-accent)' : 'var(--pg-bg)',
-                        borderColor: selected ? 'var(--pg-accent)' : 'var(--pg-border)',
-                        color: selected ? '#0b0e13' : 'var(--pg-text)',
-                      }}
-                    >
-                      <div className="font-mono text-xs font-bold">{arch}</div>
-                      <div className="text-[10px] opacity-80 leading-snug mt-0.5">
-                        {V3_ARCHETYPES[arch].tagline}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Save Slot & Confirm */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <div className="flex items-center gap-1.5 text-xs font-mono">
-                <span style={{ color: 'var(--pg-text-muted)' }}>Slot:</span>
-                {([1, 2, 3] as const).map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    onClick={() => setV3DraftSlot(s)}
-                    className="px-2.5 py-1 rounded-lg border cursor-pointer pg-btn-tactile"
-                    style={{
-                      backgroundColor: v3DraftSlot === s ? 'var(--pg-accent)' : 'var(--pg-bg)',
-                      borderColor: v3DraftSlot === s ? 'var(--pg-accent)' : 'var(--pg-border)',
-                      color: v3DraftSlot === s ? '#0b0e13' : 'var(--pg-text)',
-                    }}
-                  >
-                    #{s}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => void handleLaunchV3Campaign()}
-                className="px-5 py-2.5 rounded-xl font-sans text-xs font-bold cursor-pointer pg-btn-tactile"
-                style={{ backgroundColor: 'var(--pg-accent)', color: '#0b0e13' }}
-                data-testid="v3-confirm-launch-btn"
-              >
-                Generate &amp; Enter World
-              </button>
-            </div>
-
-            {/* Secondary Legacy v2 Option tucked neatly inside New Campaign modal */}
-            <div
-              className="pt-3 border-t flex items-center justify-between text-[11px] font-mono"
-              style={{ borderColor: 'var(--pg-border)', color: 'var(--pg-text-muted)' }}
-            >
-              <span>Prefer the older engine?</span>
-              <button
-                type="button"
-                onClick={() => handleStartNewLegacyV2(v3DraftSlot)}
-                className="underline hover:opacity-90 cursor-pointer"
-                style={{ color: 'var(--pg-text)' }}
-                data-testid="legacy-v2-wizard-link"
-              >
-                Launch Legacy v2 Wizard
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* CONTINUE CAMPAIGN MODAL (3 Save Slots with Vitality Bars & Zoom Tier Badges) */}
+      {/* CONTINUE CAMPAIGN MODAL (3 Save Slots + Safe Incompatible Legacy Save handling) */}
       {continueModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
@@ -1321,10 +667,12 @@ function AppCore() {
             <div className="space-y-2.5">
               {([1, 2, 3] as const).map((slotId) => {
                 const v3Save = v3Campaigns.find((c) => c.slotId === slotId);
-                const v2Save = campaigns.find((c) => c.slotId === slotId);
+                const legacySave = legacyV2Slots[slotId];
 
                 if (v3Save) {
-                  const cart = getWorldCartridge(v3Save.world.cartridgeId);
+                  const cart = v3Save.customWorldConfig
+                    ? compileCustomWorldBlueprint(v3Save.customWorldConfig)
+                    : getWorldCartridge(v3Save.world.cartridgeId);
                   const vitPct = Math.max(
                     0,
                     Math.min(
@@ -1346,14 +694,14 @@ function AppCore() {
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2 text-[10px] font-mono">
+                          <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono">
                             <span style={{ color: 'var(--pg-text-muted)' }}>SLOT {slotId}</span>
                             <span
                               className={`px-1.5 py-0.5 rounded border font-bold ${tierBadgeClass(
                                 v3Save.player.tier
                               )}`}
                             >
-                              v3 · {v3Save.player.tier}
+                              {v3Save.player.tier}
                             </span>
                             <span style={{ color: 'var(--pg-text-muted)' }}>
                               Turn {v3Save.turn} · Tick {v3Save.world.tick}
@@ -1363,8 +711,8 @@ function AppCore() {
                             {v3Save.player.name} · {cart.title}
                           </div>
                         </div>
-                        <span className="text-xs font-mono text-amber-300 shrink-0">
-                          ¢{v3Save.player.credits}
+                        <span className="text-xs font-mono text-amber-300 shrink-0 tabular-nums">
+                          {formatCurrency(v3Save.player.credits, cart.currencySymbol ?? '¢')}
                         </span>
                       </div>
 
@@ -1415,60 +763,39 @@ function AppCore() {
                   );
                 }
 
-                if (v2Save) {
-                  const vitPct = Math.max(
-                    0,
-                    Math.min(
-                      100,
-                      Math.round((v2Save.vitality / Math.max(1, v2Save.maxVitality)) * 100)
-                    )
-                  );
+                if (legacySave) {
                   return (
                     <div
                       key={slotId}
                       className="rounded-xl border p-3.5 space-y-2.5"
                       style={{
                         backgroundColor: 'var(--pg-bg)',
-                        borderColor: 'var(--pg-border)',
+                        borderColor: 'rgba(245, 158, 11, 0.45)',
                       }}
                       data-testid={`save-slot-${slotId}`}
                     >
                       <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
                         <span style={{ color: 'var(--pg-text-muted)' }}>SLOT {slotId}</span>
-                        <span className="px-1.5 py-0.5 rounded bg-white/10 text-white/80 border border-white/15">
-                          v2 Classic · Turn {v2Save.turn}
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/40 font-bold">
+                          <AlertTriangle className="w-3 h-3" />
+                          Incompatible Legacy Save
                         </span>
                       </div>
-                      <div className="font-sans text-sm font-bold truncate">
-                        {v2Save.character.name} · {v2Save.world.name}
+                      <div className="font-sans text-sm font-bold truncate opacity-80">
+                        {legacySave.name} · {legacySave.worldName}
                       </div>
-                      <div className="h-1.5 w-full rounded-full overflow-hidden bg-white/10">
-                        <div
-                          className="h-full rounded-full bg-emerald-400"
-                          style={{ width: `${vitPct}%` }}
-                        />
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleContinueCampaign(v2Save)}
-                          className="flex-1 py-2 rounded-lg border font-sans text-xs font-semibold cursor-pointer pg-btn-tactile"
-                          style={{
-                            backgroundColor: 'var(--pg-surface)',
-                            borderColor: 'var(--pg-border)',
-                          }}
-                        >
-                          Resume v2
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteSlot(slotId)}
-                          className="p-2 rounded-lg border text-rose-300 border-rose-500/40 cursor-pointer pg-btn-tactile"
-                          aria-label={`Delete Slot ${slotId}`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                      <p className="text-[11px] leading-snug" style={{ color: 'var(--pg-text-muted)' }}>
+                        Created on an older engine version and cannot be loaded in V4. Clear this slot to start a new campaign.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteSlot(slotId)}
+                        className="w-full py-2 rounded-lg border border-rose-500/50 bg-rose-500/15 text-rose-200 font-mono text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer pg-btn-tactile"
+                        data-testid={`clear-legacy-slot-${slotId}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Clear Slot
+                      </button>
                     </div>
                   );
                 }
@@ -1488,7 +815,7 @@ function AppCore() {
                     </span>
                     <button
                       type="button"
-                      onClick={() => openNewV3Launcher(slotId)}
+                      onClick={() => openNewCampaignForge(slotId)}
                       className="px-3 py-1.5 rounded-lg border font-mono text-xs cursor-pointer pg-btn-tactile"
                       style={{ borderColor: 'var(--pg-border)', color: 'var(--pg-accent)' }}
                     >
@@ -1502,6 +829,7 @@ function AppCore() {
         </div>
       )}
 
+      {/* ACTIVE V4 PLAY CONSOLE */}
       {screen === 'playing-v3' && activeV3Campaign && (
         <ErrorBoundary onRecoverToTitle={handleRecoverToTitle}>
           <V3PlayView
@@ -1519,94 +847,78 @@ function AppCore() {
         </ErrorBoundary>
       )}
 
-      {screen === 'wizard' && (
-        <CampaignWizard
-          initialSlot={preferredSlot}
-          existingCampaigns={campaigns}
-          roster={roster}
-          customWorlds={customWorlds}
-          customRulesets={customRulesets}
-          onImportAsset={handleImportVaultAsset}
-          onDeleteCustomWorld={handleDeleteCustomWorld}
-          onCancel={() => setScreen('title')}
-          onLaunch={handleWizardLaunch}
-        />
-      )}
-
-      {screen === 'forging' && activeCampaign && (
-        <WorldForgeScreen
-          campaign={activeCampaign}
-          onComplete={() => setScreen('playing')}
-        />
-      )}
-
-      {screen === 'playing' && activeCampaign && (
-        <PlayScreen
-          campaign={activeCampaign}
-          settings={settings}
-          tacticalAlert={tacticalAlert}
-          isNarrating={isNarrating}
-          diceTrayOpen={Boolean(pendingPlan)}
-          roster={roster}
-          customWorlds={customWorlds}
-          customRulesets={customRulesets}
-          onDismissAlert={() => setTacticalAlert(null)}
-          onSubmitFreeform={handleSubmitFreeform}
-          onUpdateSettings={handleUpdateSettings}
-          onUndoTurn={handleUndoTurn}
-          onDropItem={handleDropItem}
-          onTogglePlayMode={handleTogglePlayMode}
-          onInjectWorldEvent={handleInjectWorldEvent}
-          onImportAsset={handleImportVaultAsset}
-          onDeleteCustomWorld={handleDeleteCustomWorld}
-          onReturnToTitle={() => {
-            clearActiveSession();
-            setResumedSession(null);
-            void refreshPersistence();
-            setScreen('title');
+      {/* PLAYER-FOCUSED SETTINGS MODAL (zero backdrop-blur for mobile Chromium safety) */}
+      {settingsOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Settings and Offline Vault"
+          data-testid="settings-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSettingsOpen(false);
           }}
-        />
+        >
+          <div
+            className="w-full max-w-xl max-h-[90vh] flex flex-col rounded-2xl border overflow-hidden pg-surface-card pg-animate-card-pop"
+            style={{
+              backgroundColor: 'var(--pg-surface)',
+              borderColor: 'var(--pg-border)',
+              color: 'var(--pg-text)',
+            }}
+          >
+            <div
+              className="flex items-center justify-between gap-2 px-5 py-4 border-b shrink-0"
+              style={{ borderColor: 'var(--pg-border)' }}
+            >
+              <div>
+                <h2 className="text-base font-bold font-sans tracking-tight">Settings</h2>
+                <p className="text-xs" style={{ color: 'var(--pg-text-muted)' }}>
+                  Appearance · Tabletop · Offline Vault · Local AI
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                className="p-2 rounded-lg border cursor-pointer pg-btn-tactile"
+                style={{
+                  backgroundColor: 'var(--pg-bg)',
+                  borderColor: 'var(--pg-border)',
+                  color: 'var(--pg-text-muted)',
+                }}
+                aria-label="Close settings"
+                data-testid="close-settings-btn"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-5 py-4">
+              <SettingsAndVaultPanel
+                settings={settings}
+                onUpdateSettings={(next) => void handleUpdateSettings(next)}
+                activeCampaign={activeV3Campaign}
+                savedCampaigns={v3Campaigns}
+                onImportV4Save={handleImportV4Save}
+                onLaunchCustomBlueprint={handleLaunchCustomBlueprint}
+              />
+            </div>
+          </div>
+        </div>
       )}
 
-      {screen === 'playing' && activeCampaign && pendingPlan && (
-        <DiceTray
-          campaign={activeCampaign}
-          plan={pendingPlan}
-          rolledPreview={rolledPreview}
-          diceMode={settings.diceMode ?? 'virtual-3d'}
-          devilsBargainsEnabled={settings.devilsBargainsEnabled === true}
-          isNarrating={isNarrating}
-          onChangeDiceMode={handleChangeDiceMode}
-          onRoll={handleRollDice}
-          onSubmitPhysicalRoll={handleSubmitPhysicalRoll}
-          onResolveChoice={handleResolveTrayChoice}
-          onCancel={() => {
-            setPendingPlan(null);
-            setRolledPreview(null);
-            setDevilBargainAccepted(false);
-          }}
-        />
-      )}
-
-      <SettingsModal
-        open={settingsOpen}
-        settings={settings}
-        roster={roster}
-        customWorlds={customWorlds}
-        customRulesets={customRulesets}
-        onUpdate={handleUpdateSettings}
-        onImportAsset={handleImportVaultAsset}
-        onDeleteCustomWorld={handleDeleteCustomWorld}
-        onClose={() => setSettingsOpen(false)}
+      {/* HIDDEN DEVELOPER CONSOLE (7-tap V4 badge OR /dev / /dev_brain) */}
+      <DevBrainModal
+        open={devBrainOpen}
+        showBrainTrace={settings.showBrainTrace === true}
+        onToggleBrainTrace={() =>
+          void handleUpdateSettings({
+            ...settings,
+            showBrainTrace: !settings.showBrainTrace,
+          })
+        }
+        onClose={() => setDevBrainOpen(false)}
       />
-
-      <GraveyardModal
-        open={graveyardOpen}
-        records={graveyard}
-        onClose={() => setGraveyardOpen(false)}
-      />
-
-      <DevBrainModal open={devBrainOpen} onClose={() => setDevBrainOpen(false)} />
     </>
   );
 }

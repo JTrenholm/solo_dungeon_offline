@@ -108,6 +108,8 @@ html,
 body,
 #root {
   height: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
   margin: 0;
   padding: 0;
   background-color: var(--pg-bg);
@@ -525,24 +527,156 @@ pre,
   }
 }
 
-.pg-card-pop {
+.pg-card-pop,
+.pg-animate-card-pop {
   animation: pg-card-pop 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.pg-shake {
+.pg-shake,
+.pg-animate-shake {
   animation: pg-shake 260ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
 }
 
-.pg-crit-flash {
+.pg-crit-flash,
+.pg-animate-crit-flash {
   animation: pg-crit-flash 500ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.pg-delta-float {
+.pg-delta-float,
+.pg-animate-delta-float {
   animation: pg-delta-float 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.pg-danger-pulse {
+.pg-danger-pulse,
+.pg-animate-danger-pulse {
   animation: pg-danger-pulse 1.5s ease-in-out infinite;
+}
+
+/* =====================================================================
+   V4 Pass 2: 3D-Shaded Widget Animations & Elevated Diorama Surfaces
+   (100% GPU-composited transform/opacity — zero backdrop-blur/WebGL)
+   ===================================================================== */
+
+@keyframes pg-liquid-slosh {
+  0%,
+  100% {
+    transform: translate3d(-4px, 0, 0);
+  }
+  50% {
+    transform: translate3d(4px, 0, 0);
+  }
+}
+
+@keyframes pg-bubble-rise {
+  0% {
+    transform: translate3d(0, 6px, 0) scale(0.75);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.75;
+  }
+  80% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translate3d(0, -14px, 0) scale(1.05);
+    opacity: 0;
+  }
+}
+
+@keyframes pg-siren-pulse {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 1px rgba(239, 68, 68, 0.55),
+      0 0 16px -2px rgba(239, 68, 68, 0.42);
+  }
+  50% {
+    box-shadow:
+      0 0 0 1px rgba(59, 130, 246, 0.6),
+      0 0 16px -2px rgba(59, 130, 246, 0.46);
+  }
+}
+
+@keyframes pg-glint-sweep {
+  0%,
+  72% {
+    transform: translate3d(-120%, 0, 0);
+    opacity: 0;
+  }
+  82% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate3d(140%, 0, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes pg-beacon-ping {
+  0% {
+    transform: scale(0.88);
+    opacity: 0.85;
+  }
+  75%,
+  100% {
+    transform: scale(1.72);
+    opacity: 0;
+  }
+}
+
+.pg-liquid-slosh {
+  animation: pg-liquid-slosh 3.4s ease-in-out infinite;
+  will-change: transform;
+}
+
+.pg-bubble-rise {
+  animation: pg-bubble-rise 2.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.pg-siren-pulse {
+  animation: pg-siren-pulse 1.15s ease-in-out infinite;
+}
+
+.pg-glint-sweep {
+  animation: pg-glint-sweep 4.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.pg-beacon-ping {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pg-beacon-ping 2.1s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.pg-bevel-stage {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0) 34%),
+    var(--pg-surface);
+  border: 1px solid var(--pg-border);
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    inset 0 -18px 28px -22px rgba(0, 0, 0, 0.72),
+    0 12px 26px -14px rgba(0, 0, 0, 0.8),
+    0 3px 8px -3px rgba(0, 0, 0, 0.6);
+}
+
+.pg-medallion {
+  background:
+    radial-gradient(circle at 30% 24%, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.02) 45%, rgba(0, 0, 0, 0.36) 100%),
+    var(--pg-surface-elevated);
+  border-top: 1px solid rgba(255, 255, 255, 0.15);
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.1),
+    0 6px 14px -8px rgba(0, 0, 0, 0.78);
+  transition: transform 110ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.pg-medallion:active:not(:disabled) {
+  transform: scale(0.96) translateY(1px);
 }
 
 .pg-surface-card {
@@ -593,10 +727,20 @@ pre,
   .pg-die-shadow-rolling,
   .pg-verdict-pop,
   .pg-card-pop,
+  .pg-animate-card-pop,
   .pg-shake,
+  .pg-animate-shake,
   .pg-crit-flash,
+  .pg-animate-crit-flash,
   .pg-delta-float,
-  .pg-danger-pulse {
+  .pg-animate-delta-float,
+  .pg-danger-pulse,
+  .pg-animate-danger-pulse,
+  .pg-liquid-slosh,
+  .pg-bubble-rise,
+  .pg-siren-pulse,
+  .pg-glint-sweep,
+  .pg-beacon-ping {
     animation: none;
   }
   *,
@@ -605,4 +749,5 @@ pre,
     transition-duration: 0.01ms !important;
   }
 }
+
 

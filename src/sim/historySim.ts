@@ -23,6 +23,64 @@ function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(val)));
 }
 
+function buildEraClueName(
+  kind: 'HEIST' | 'BRIBE' | 'MUTINY_PLOT' | 'BETRAYAL' | 'ASSASSINATION',
+  subject: string,
+  cartridge: WorldCartridge,
+  scopeMode: SimWorld['scopeMode'],
+  rng: SeededRng
+): string {
+  const pools = cartridge.eraPools ?? [];
+  const isModernGroup =
+    pools.includes('modern') || pools.includes('spy') || pools.includes('war');
+  const isScifi =
+    pools.includes('scifi') ||
+    (pools.length === 0 && scopeMode === 'PRESSURE_COOKER');
+
+  if (isModernGroup) {
+    switch (kind) {
+      case 'BRIBE':
+        return `${rng.pick(['Encrypted Payout Drive', 'Burner Call Log'])} (${subject})`;
+      case 'ASSASSINATION':
+        return `${rng.pick(['Bloodied Burner Phone', 'Tampered Dashcam Chip'])} (${subject})`;
+      case 'HEIST':
+        return `${rng.pick(['Shredded Manifest', 'Tampered Dashcam Chip'])} (${subject})`;
+      case 'MUTINY_PLOT':
+        return `${rng.pick(['Leaked Wiretap Tape', 'Burner Call Log'])} (${subject})`;
+      case 'BETRAYAL':
+        return `${rng.pick(['Leaked Wiretap Tape', 'Encrypted Payout Drive'])} (${subject})`;
+    }
+  }
+
+  if (isScifi) {
+    switch (kind) {
+      case 'BRIBE':
+        return `Encrypted Payout Chit (${subject})`;
+      case 'ASSASSINATION':
+        return `Scorched ID Tag (${subject})`;
+      case 'HEIST':
+        return `Tampered Transfer Log (${subject})`;
+      case 'MUTINY_PLOT':
+        return `Mutiny Comms Slate (${subject})`;
+      case 'BETRAYAL':
+        return `Bloodstained Command Override (${subject})`;
+    }
+  }
+
+  switch (kind) {
+    case 'BRIBE':
+      return `Wax-Sealed Bribe Receipt (${subject})`;
+    case 'ASSASSINATION':
+      return `Stained Blood-Token (${subject})`;
+    case 'HEIST':
+      return `Smudged Guild Tally (${subject})`;
+    case 'MUTINY_PLOT':
+      return `Coded Coup Dispatch (${subject})`;
+    case 'BETRAYAL':
+      return `Broken Signet (${subject})`;
+  }
+}
+
 function deepCloneWorld(world: SimWorld): SimWorld {
   return {
     seed: world.seed,
@@ -637,10 +695,13 @@ function runSingleTick(
         canSpawnClue(world, originNode.id, 'STANDARD', preSimMode)
       ) {
         spawnedClueId = nextArtifactId(world, tickNumber);
-        clueName =
-          world.scopeMode === 'PRESSURE_COOKER'
-            ? `Tampered Transfer Log (${targetAsset.name})`
-            : `Smudged Dockside Tally (${targetAsset.name})`;
+        clueName = buildEraClueName(
+          'HEIST',
+          targetAsset.name,
+          cartridge,
+          world.scopeMode,
+          rng
+        );
         const clueAsset: SimAsset = {
           id: spawnedClueId,
           name: clueName,
@@ -743,10 +804,13 @@ function runSingleTick(
 
       if (canSpawnClue(world, meetNode.id, 'HIGH', preSimMode)) {
         receiptId = nextArtifactId(world, tickNumber);
-        receiptName =
-          world.scopeMode === 'PRESSURE_COOKER'
-            ? `Encrypted Payout Chit (${target.name})`
-            : `Wax-Sealed Bribe Receipt (${target.name})`;
+        receiptName = buildEraClueName(
+          'BRIBE',
+          target.name,
+          cartridge,
+          world.scopeMode,
+          rng
+        );
 
         world.assets.push({
           id: receiptId,
@@ -877,10 +941,13 @@ function runSingleTick(
 
         if (canSpawnClue(world, loc.id, 'HIGH', preSimMode)) {
           cipherId = nextArtifactId(world, tickNumber);
-          cipherName =
-            world.scopeMode === 'PRESSURE_COOKER'
-              ? `Mutiny Comms Slate (${plotter.name})`
-              : `Coded Coup Dispatch (${plotter.name})`;
+          cipherName = buildEraClueName(
+            'MUTINY_PLOT',
+            plotter.name,
+            cartridge,
+            world.scopeMode,
+            rng
+          );
 
           world.assets.push({
             id: cipherId,
@@ -979,10 +1046,13 @@ function runSingleTick(
       let proofName: string | null = null;
       if (canSpawnClue(world, coupNode.id, 'HIGH', preSimMode)) {
         proofId = nextArtifactId(world, tickNumber);
-        proofName =
-          world.scopeMode === 'PRESSURE_COOKER'
-            ? `Bloodstained Command Override (${leader.name})`
-            : `Broken Signet of ${leader.name}`;
+        proofName = buildEraClueName(
+          'BETRAYAL',
+          leader.name,
+          cartridge,
+          world.scopeMode,
+          rng
+        );
         world.assets.push({
           id: proofId,
           name: proofName,
@@ -1116,10 +1186,13 @@ function runSingleTick(
 
       if (canSpawnClue(world, strikeNode.id, 'HIGH', preSimMode)) {
         evidenceId = nextArtifactId(world, tickNumber);
-        evidenceName =
-          world.scopeMode === 'PRESSURE_COOKER'
-            ? `Scorched ID Tag (${victim.name})`
-            : `Stained Blood-Token (${victim.name})`;
+        evidenceName = buildEraClueName(
+          'ASSASSINATION',
+          victim.name,
+          cartridge,
+          world.scopeMode,
+          rng
+        );
 
         world.assets.push({
           id: evidenceId,

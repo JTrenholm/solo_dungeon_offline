@@ -1,34 +1,44 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Backpack,
   Compass,
+  Crosshair,
   Crown,
   Dices,
   Eye,
+  FileText,
+  Flame,
   Heart,
   Info,
+  KeyRound,
   LogOut,
   Map as MapIcon,
+  MessageSquare,
   Network,
+  Package,
   Send,
   Settings,
   Shield,
   Skull,
   Sparkles,
+  Swords,
   Users,
   X,
+  Zap,
 } from 'lucide-react';
 import type { AppSettings, DiceMode } from '../types/game';
 import { sfx } from '../audio/sfx';
 import type { PreRollContract } from '../sim/actionCompiler';
-import type { StimulusType } from '../sim/types';
+import type { AssetKind, SimAsset, StimulusType, WorldTrackerDef } from '../sim/types';
 import {
   STIMULUS_TYPES,
   extractBrainFeatures,
   recordBrainFeedback,
 } from '../sim/stimulusBrain';
 import { getWorldCartridge } from '../sim/cartridges';
+import { compileCustomWorldBlueprint } from '../sim/worldBlueprints';
 import {
   EMPIRE_DECREE_COSTS,
   V3_ARCHETYPES,
@@ -45,6 +55,8 @@ import {
   type V3CampaignState,
 } from '../sim/v3Campaign';
 import { saveActiveSession, saveV3Campaign } from '../storage/db';
+import { WorldTrackerWidgets } from './WorldTrackerWidgets';
+import { InteractiveNodeMap } from './InteractiveNodeMap';
 
 export type V3SubTab = 'play' | 'conspiracy' | 'map' | 'ops';
 
@@ -77,6 +89,17 @@ const STIMULUS_SHORT_LABELS: Record<StimulusType, string> = {
 function sanitizeSubTab(raw?: string): V3SubTab {
   if (raw === 'conspiracy' || raw === 'map' || raw === 'ops') return raw;
   return 'play';
+}
+
+/** Format currency cleanly: "$80", "¢80", "£80" vs "80 GP", "80 R" */
+function formatCurrency(amount: number, symbol: string): string {
+  const absStr = Math.abs(amount).toLocaleString();
+  const trimmed = (symbol || '¢').trim();
+  const isMultiOrAlpha = trimmed.length > 1 || /^[a-zA-Z]+$/.test(trimmed);
+  const sign = amount < 0 ? '-' : '';
+  return isMultiOrAlpha
+    ? `${sign}${absStr} ${trimmed.toUpperCase()}`
+    : `${sign}${trimmed}${absStr}`;
 }
 
 function tierBadgeStyle(tier: 'STREET' | 'CREW' | 'EMPIRE'): string {
@@ -115,15 +138,88 @@ function turnSpineColor(entry: V3CampaignState['log'][number]): string {
 
 function affordancePillColor(tag: string): string {
   if (tag === 'flammable' || tag === 'lethal' || tag === 'pressurized' || tag === 'ventable') {
-    return 'bg-rose-500/12 text-rose-300 border-rose-500/35';
+    return 'bg-rose-500/14 text-rose-300 border-rose-500/40';
   }
   if (tag === 'conductive' || tag === 'sealed' || tag === 'fortified' || tag === 'dark') {
-    return 'bg-sky-500/12 text-sky-300 border-sky-500/35';
+    return 'bg-sky-500/14 text-sky-300 border-sky-500/40';
   }
   if (tag === 'black_market' || tag === 'supply_hub' || tag === 'leverage' || tag === 'corruptible') {
-    return 'bg-amber-500/12 text-amber-300 border-amber-500/35';
+    return 'bg-amber-500/14 text-amber-300 border-amber-500/40';
   }
-  return 'bg-emerald-500/12 text-emerald-300 border-emerald-500/35';
+  return 'bg-emerald-500/14 text-emerald-300 border-emerald-500/40';
+}
+
+const GENRE_THEME_ACCENTS: Record<string, { bar: string; tint: string }> = {
+  'noir-crime': { bar: '#ef4444', tint: 'rgba(239, 68, 68, 0.08)' },
+  'dark-fantasy': { bar: '#f59e0b', tint: 'rgba(245, 158, 11, 0.09)' },
+  'hard-scifi': { bar: '#38bdf8', tint: 'rgba(56, 189, 248, 0.09)' },
+  'neon-vice': { bar: '#ec4899', tint: 'rgba(236, 72, 153, 0.09)' },
+  'espionage-slate': { bar: '#2dd4bf', tint: 'rgba(45, 212, 191, 0.08)' },
+  'wartime-brass': { bar: '#d97706', tint: 'rgba(217, 119, 6, 0.09)' },
+  'aether-brass': { bar: '#a855f7', tint: 'rgba(168, 85, 247, 0.09)' },
+};
+
+const FACTION_RING_COLORS = ['#eab308', '#38bdf8', '#f43f5e', '#10b981', '#a855f7', '#f97316'];
+
+function legalityBadgeStyle(legality?: SimAsset['legality']): { label: string; cls: string } {
+  if (legality === 'CONTRABAND') {
+    return {
+      label: 'Contraband',
+      cls: 'bg-rose-500/15 text-rose-300 border-rose-500/40',
+    };
+  }
+  if (legality === 'RESTRICTED') {
+    return {
+      label: 'Restricted',
+      cls: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
+    };
+  }
+  return {
+    label: 'Legal',
+    cls: 'bg-emerald-500/12 text-emerald-300 border-emerald-500/35',
+  };
+}
+
+function renderAssetIcon(kind: AssetKind) {
+  switch (kind) {
+    case 'WEAPON':
+      return <Swords className="w-3.5 h-3.5 text-rose-300 shrink-0" />;
+    case 'KEY':
+      return <KeyRound className="w-3.5 h-3.5 text-amber-300 shrink-0" />;
+    case 'LEDGER':
+    case 'DEED':
+    case 'INTEL':
+      return <FileText className="w-3.5 h-3.5 text-sky-300 shrink-0" />;
+    case 'ARCANA':
+      return <Flame className="w-3.5 h-3.5 text-violet-300 shrink-0" />;
+    case 'CONSUMABLE':
+      return <Zap className="w-3.5 h-3.5 text-emerald-300 shrink-0" />;
+    default:
+      return <Package className="w-3.5 h-3.5 text-amber-200 shrink-0" />;
+  }
+}
+
+function extractTrackerDeltas(
+  mutations: string[],
+  trackers?: WorldTrackerDef[]
+): Array<{ label: string; delta: string; positive: boolean }> {
+  if (!trackers || trackers.length === 0) return [];
+  const found: Array<{ label: string; delta: string; positive: boolean }> = [];
+  for (const line of mutations) {
+    for (const tr of trackers) {
+      if (line.toLowerCase().includes(tr.label.toLowerCase())) {
+        const match = line.match(/([+-]\d+(?:\.\d+)?)/);
+        if (match) {
+          found.push({
+            label: tr.label,
+            delta: match[1],
+            positive: match[1].startsWith('+'),
+          });
+        }
+      }
+    }
+  }
+  return found.slice(0, 3);
 }
 
 export function V3PlayView({
@@ -153,6 +249,7 @@ export function V3PlayView({
   const [consoleShakeKey, setConsoleShakeKey] = useState(0);
   const [cardShakeKey, setCardShakeKey] = useState(0);
   const [claimedToast, setClaimedToast] = useState<string | null>(null);
+  const [selectedActorId, setSelectedActorId] = useState<string | null>(null);
 
   // Trailing damage ghost Vitality bar
   const [ghostVitality, setGhostVitality] = useState<number>(campaign.player.vitality);
@@ -248,22 +345,58 @@ export function V3PlayView({
     };
   }, [flushSessionSnapshot]);
 
+  const prevLogLenRef = useRef<number>(campaign.log.length);
+
   useEffect(() => {
-    if (subTab === 'play') {
+    // Scroll to top when switching tabs so 3D Trackers / Interactive Map are framed cleanly
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  }, [subTab]);
+
+  useEffect(() => {
+    // Only auto-scroll the chronicle when a NEW turn entry is appended during play
+    if (subTab === 'play' && campaign.log.length > prevLogLenRef.current) {
       feedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
+    prevLogLenRef.current = campaign.log.length;
   }, [campaign.log.length, subTab]);
 
   const cartridge = useMemo(
-    () => getWorldCartridge(campaign.world.cartridgeId),
-    [campaign.world.cartridgeId]
+    () =>
+      campaign.customWorldConfig
+        ? compileCustomWorldBlueprint(campaign.customWorldConfig)
+        : getWorldCartridge(campaign.world.cartridgeId),
+    [campaign.customWorldConfig, campaign.world.cartridgeId]
   );
+
+  const currencySymbol = cartridge.currencySymbol ?? '¢';
+  const genreAccent =
+    (cartridge.genreTheme && GENRE_THEME_ACCENTS[cartridge.genreTheme]) || null;
+
+  const factionRingColorMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    campaign.world.factions.forEach((f, idx) => {
+      map[f.id] = FACTION_RING_COLORS[idx % FACTION_RING_COLORS.length];
+    });
+    return map;
+  }, [campaign.world.factions]);
 
   const currentNode = useMemo(
     () =>
       campaign.world.nodes.find((n) => n.id === campaign.player.currentNodeId) ??
       campaign.world.nodes[0],
     [campaign.world.nodes, campaign.player.currentNodeId]
+  );
+
+  useEffect(() => {
+    setSelectedActorId(null);
+  }, [currentNode.id]);
+
+  const canLaunderHere = useMemo(
+    () =>
+      currentNode.tags.includes('black_market') ||
+      currentNode.tags.includes('corruptible') ||
+      currentNode.tags.includes('supply_hub'),
+    [currentNode.tags]
   );
 
   const localActors = useMemo(
@@ -290,7 +423,27 @@ export function V3PlayView({
     [campaign.world.assets, currentNode.id]
   );
 
-  const roomLeads = useMemo(() => getDynamicRoomLeads(campaign), [campaign]);
+  const roomLeads = useMemo(() => {
+    const raw = getDynamicRoomLeads(campaign);
+    return raw.map((lead) => {
+      if (
+        /short the conductive relays/i.test(lead) &&
+        !currentNode.tags.includes('conductive')
+      ) {
+        if (
+          currentNode.tags.includes('pressurized') ||
+          currentNode.tags.includes('ventable')
+        ) {
+          return `Vent the pressurized seals in ${currentNode.name} to break security`;
+        }
+        if (currentNode.tags.includes('flammable')) {
+          return `Rig a flash-fire hazard in ${currentNode.name} to scatter patrols`;
+        }
+        return `Gather local rumors and intel around ${currentNode.name}`;
+      }
+      return lead;
+    });
+  }, [campaign, currentNode.name, currentNode.tags]);
 
   const knownRumors = useMemo(() => {
     const knownSet = new Set(campaign.player.knownRumorIds);
@@ -312,8 +465,9 @@ export function V3PlayView({
     const trimmed = rawText.trim();
     if (!trimmed || campaign.status !== 'ALIVE') return;
 
-    // Secret developer command: /dev_brain opens DevBrainModal without spending a turn
-    if (trimmed.toLowerCase() === '/dev_brain') {
+    // Secret developer command: /dev_brain or /dev opens DevBrainModal without spending a turn
+    const lowerCmd = trimmed.toLowerCase();
+    if (lowerCmd === '/dev_brain' || lowerCmd === '/dev') {
       setDraftInput('');
       setPendingContract(null);
       sfx.playChime();
@@ -620,7 +774,7 @@ export function V3PlayView({
   return (
     <div
       key={consoleShakeKey > 0 ? `console-shake-${consoleShakeKey}` : 'console-base'}
-      className={`min-h-screen w-full flex flex-col ${
+      className={`min-h-screen w-full max-w-full overflow-x-hidden flex flex-col ${
         consoleShakeKey > 0 ? 'pg-animate-shake' : ''
       }`}
       style={{ backgroundColor: 'var(--pg-bg)', color: 'var(--pg-text)' }}
@@ -628,24 +782,25 @@ export function V3PlayView({
     >
       {/* TACTILE STICKY TOP HUD (zero backdrop-blur for mobile Chromium RAM safety) */}
       <header
-        className="sticky top-0 z-30 border-b shadow-md"
+        className="sticky top-0 z-30 w-full max-w-full overflow-x-hidden border-b shadow-md"
         style={{
           backgroundColor: 'var(--pg-surface)',
           borderColor: 'var(--pg-border)',
+          borderTop: genreAccent ? `2px solid ${genreAccent.bar}` : undefined,
         }}
       >
-        <div className="max-w-5xl mx-auto px-3 sm:px-5 pt-2.5 pb-2.5 space-y-2.5">
-          {/* Row 1: Cartridge Title, Zoom Tier, Vitality Bar, Credits, Exit */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
+        <div className="w-full max-w-5xl mx-auto px-3 sm:px-5 pt-2.5 pb-2.5 space-y-2 min-w-0">
+          {/* Row 1: Responsive 2-row wrap on compact viewports, single row on desktop */}
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0 max-w-full">
               <span
-                className="font-sans font-bold text-sm sm:text-base tracking-tight truncate"
+                className="font-sans font-bold text-sm sm:text-base tracking-tight truncate min-w-0"
                 style={{ color: 'var(--pg-text)' }}
               >
                 {cartridge.title}
               </span>
               <span
-                className={`text-[10px] font-mono font-bold uppercase tracking-widest px-2 py-0.5 rounded-md border ${tierBadgeStyle(
+                className={`shrink-0 text-[10px] font-mono font-bold uppercase tracking-widest px-2 py-0.5 rounded-md border ${tierBadgeStyle(
                   campaign.player.tier
                 )}`}
                 data-testid="v3-tier-badge"
@@ -653,7 +808,7 @@ export function V3PlayView({
                 {campaign.player.tier}
               </span>
               <span
-                className="hidden md:inline text-[11px] font-mono"
+                className="hidden md:inline shrink-0 text-[11px] font-mono"
                 style={{ color: 'var(--pg-text-muted)' }}
               >
                 Tick {campaign.world.tick}
@@ -663,121 +818,126 @@ export function V3PlayView({
               </span>
             </div>
 
-            <div className="flex items-center gap-1.5 sm:gap-2">
-              {/* Animated Vitality Bar with trailing damage ghost */}
-              <div
-                className={`flex items-center gap-2 px-2.5 py-1 rounded-lg border text-xs font-mono ${
-                  lowVitality ? 'pg-animate-danger-pulse border-rose-500/70' : ''
-                }`}
-                style={{
-                  backgroundColor: 'var(--pg-bg)',
-                  borderColor: lowVitality ? undefined : 'var(--pg-border)',
-                }}
-                title="Player Vitality"
-              >
-                <Heart
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    lowVitality
-                      ? 'text-rose-400'
-                      : vitPct <= 60
-                        ? 'text-amber-300'
-                        : 'text-emerald-400'
+            <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2 flex-wrap min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {/* Animated Vitality Bar with trailing damage ghost */}
+                <div
+                  className={`flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 rounded-lg border text-xs font-mono shrink-0 ${
+                    lowVitality ? 'pg-animate-danger-pulse border-rose-500/70' : ''
                   }`}
-                />
-                <div className="w-14 sm:w-20 h-2 rounded-full overflow-hidden bg-white/10 relative">
-                  {/* Trailing ghost damage bar */}
-                  <div
-                    className="absolute inset-y-0 left-0 bg-rose-400/65 transition-all duration-500 ease-out"
-                    style={{ width: `${ghostVitPct}%` }}
-                  />
-                  {/* Live Vitality fill */}
-                  <div
-                    className={`absolute inset-y-0 left-0 transition-all duration-200 ${
-                      lowVitality
-                        ? 'bg-rose-500'
-                        : vitPct <= 60
-                          ? 'bg-amber-400'
-                          : 'bg-emerald-400'
-                    }`}
-                    style={{ width: `${vitPct}%` }}
-                  />
-                </div>
-                <span
-                  className={`font-bold ${
-                    lowVitality
-                      ? 'text-rose-300'
-                      : vitPct <= 60
-                        ? 'text-amber-200'
-                        : 'text-emerald-300'
-                  }`}
-                  data-testid="v3-vit-readout"
+                  style={{
+                    backgroundColor: 'var(--pg-bg)',
+                    borderColor: lowVitality ? undefined : 'var(--pg-border)',
+                  }}
+                  title="Player Vitality"
                 >
-                  {campaign.player.vitality}
-                </span>
+                  <Heart
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      lowVitality
+                        ? 'text-rose-400'
+                        : vitPct <= 60
+                          ? 'text-amber-300'
+                          : 'text-emerald-400'
+                    }`}
+                  />
+                  <div className="w-12 sm:w-20 h-2 rounded-full overflow-hidden bg-white/10 relative">
+                    {/* Trailing ghost damage bar */}
+                    <div
+                      className="absolute inset-y-0 left-0 bg-rose-400/65 transition-all duration-500 ease-out"
+                      style={{ width: `${ghostVitPct}%` }}
+                    />
+                    {/* Live Vitality fill */}
+                    <div
+                      className={`absolute inset-y-0 left-0 transition-all duration-200 ${
+                        lowVitality
+                          ? 'bg-rose-500'
+                          : vitPct <= 60
+                            ? 'bg-amber-400'
+                            : 'bg-emerald-400'
+                      }`}
+                      style={{ width: `${vitPct}%` }}
+                    />
+                  </div>
+                  <span
+                    className={`font-bold tabular-nums ${
+                      lowVitality
+                        ? 'text-rose-300'
+                        : vitPct <= 60
+                          ? 'text-amber-200'
+                          : 'text-emerald-300'
+                    }`}
+                    data-testid="v3-vit-readout"
+                  >
+                    {campaign.player.vitality}
+                  </span>
+                </div>
+
+                {/* Crisp Credits Pill */}
+                <div
+                  className="flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-lg border text-xs font-mono font-semibold text-amber-300 tabular-nums shrink-0"
+                  style={{
+                    backgroundColor: 'var(--pg-bg)',
+                    borderColor: 'var(--pg-border)',
+                  }}
+                  title="Liquid Funds"
+                  data-testid="v4-currency-pill"
+                >
+                  <span>{formatCurrency(campaign.player.credits, currencySymbol)}</span>
+                </div>
               </div>
 
-              {/* Crisp Credits Pill */}
-              <div
-                className="flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-mono font-semibold text-amber-300"
-                style={{
-                  backgroundColor: 'var(--pg-bg)',
-                  borderColor: 'var(--pg-border)',
-                }}
-                title="Liquid Credits"
-              >
-                <span>¢{campaign.player.credits}</span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleToggleDiceMode}
+                  className="px-2 py-1 rounded-lg border text-[11px] font-mono flex items-center gap-1 cursor-pointer pg-btn-tactile"
+                  style={{
+                    backgroundColor: 'var(--pg-bg)',
+                    borderColor: 'var(--pg-border)',
+                    color: 'var(--pg-text-muted)',
+                  }}
+                  title="Toggle Virtual 3D vs Physical d100 Dice"
+                >
+                  <Dices className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">
+                    {diceMode === 'physical' ? 'Physical' : '3D d100'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="p-1.5 rounded-lg border cursor-pointer pg-btn-tactile"
+                  style={{
+                    backgroundColor: 'var(--pg-bg)',
+                    borderColor: 'var(--pg-border)',
+                    color: 'var(--pg-text-muted)',
+                  }}
+                  aria-label="Open Settings"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleExplicitExit}
+                  className="px-2 sm:px-2.5 py-1 rounded-lg border text-xs font-mono font-semibold flex items-center gap-1.5 cursor-pointer pg-btn-tactile"
+                  style={{
+                    backgroundColor: 'var(--pg-bg)',
+                    borderColor: 'color-mix(in srgb, var(--pg-accent) 60%, var(--pg-border))',
+                    color: 'var(--pg-text)',
+                  }}
+                  data-testid="v3-save-exit-btn"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Exit</span>
+                </button>
               </div>
-
-              <button
-                type="button"
-                onClick={handleToggleDiceMode}
-                className="px-2 py-1 rounded-lg border text-[11px] font-mono flex items-center gap-1 cursor-pointer pg-btn-tactile"
-                style={{
-                  backgroundColor: 'var(--pg-bg)',
-                  borderColor: 'var(--pg-border)',
-                  color: 'var(--pg-text-muted)',
-                }}
-                title="Toggle Virtual 3D vs Physical d100 Dice"
-              >
-                <Dices className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">
-                  {diceMode === 'physical' ? 'Physical' : '3D d100'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenSettings}
-                className="p-1.5 rounded-lg border cursor-pointer pg-btn-tactile"
-                style={{
-                  backgroundColor: 'var(--pg-bg)',
-                  borderColor: 'var(--pg-border)',
-                  color: 'var(--pg-text-muted)',
-                }}
-                aria-label="Open Settings"
-              >
-                <Settings className="w-3.5 h-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleExplicitExit}
-                className="px-2.5 py-1 rounded-lg border text-xs font-mono font-semibold flex items-center gap-1.5 cursor-pointer pg-btn-tactile"
-                style={{
-                  backgroundColor: 'var(--pg-bg)',
-                  borderColor: 'color-mix(in srgb, var(--pg-accent) 60%, var(--pg-border))',
-                  color: 'var(--pg-text)',
-                }}
-                data-testid="v3-save-exit-btn"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Exit</span>
-              </button>
             </div>
           </div>
 
-          {/* Row 2: Visual Segmented Pip Pressure Clocks Strip */}
-          <div className="flex items-center gap-2 overflow-x-auto pb-0.5 no-scrollbar">
+          {/* Row 2: Visual Segmented Pip Pressure Clocks Strip (single compact scrollable row on all viewports) */}
+          <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto pb-0.5 no-scrollbar min-w-0 max-w-full">
             {campaign.world.clocks.map((clock) => {
               const ratio = clock.current / Math.max(1, clock.max);
               const critical = clock.current >= clock.max - 1;
@@ -787,7 +947,7 @@ export function V3PlayView({
               return (
                 <div
                   key={clock.id}
-                  className={`shrink-0 flex items-center gap-2 px-2.5 py-1 rounded-lg border text-[11px] font-mono ${
+                  className={`shrink-0 flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-mono ${
                     critical ? 'pg-animate-danger-pulse border-rose-500/70' : ''
                   }`}
                   style={{
@@ -801,20 +961,20 @@ export function V3PlayView({
                   title={clock.consequence}
                 >
                   <span
-                    className={
+                    className={`truncate max-w-[125px] sm:max-w-none ${
                       critical ? 'text-rose-300 font-semibold' : warm ? 'text-orange-300' : ''
-                    }
+                    }`}
                     style={!critical && !warm ? { color: 'var(--pg-text-muted)' } : undefined}
                   >
                     {clock.name}
                   </span>
-                  <div className="flex items-center gap-0.5" aria-hidden="true">
+                  <div className="flex items-center gap-0.5 shrink-0" aria-hidden="true">
                     {Array.from({ length: pipCount }).map((_, idx) => {
                       const filled = idx < clock.current;
                       return (
                         <span
                           key={idx}
-                          className={`w-2 h-2.5 rounded-[2px] border transition-colors ${
+                          className={`w-1.5 sm:w-2 h-2.5 rounded-[2px] border transition-colors ${
                             filled
                               ? critical
                                 ? 'bg-rose-500 border-rose-300'
@@ -828,13 +988,13 @@ export function V3PlayView({
                     })}
                   </div>
                   <span
-                    className={
+                    className={`shrink-0 tabular-nums ${
                       critical
                         ? 'text-rose-300 font-bold'
                         : warm
                           ? 'text-orange-300 font-semibold'
                           : 'text-amber-300'
-                    }
+                    }`}
                   >
                     {clock.current}/{clock.max}
                   </span>
@@ -845,9 +1005,9 @@ export function V3PlayView({
 
           {/* Row 3: 4-Tab Pill Rail */}
           <nav
-            className="grid grid-cols-4 gap-1 p-1 rounded-xl border"
+            className="grid grid-cols-4 gap-1 p-1 rounded-xl border w-full min-w-0"
             style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
-            aria-label="v3 Console Tabs"
+            aria-label="Console Tabs"
           >
             {(
               [
@@ -886,7 +1046,7 @@ export function V3PlayView({
                     setSubTab(tab.id);
                   }}
                   data-testid={`v3-tab-${tab.id}`}
-                  className="py-1.5 px-2 rounded-lg text-[11px] sm:text-xs font-mono flex items-center justify-center gap-1.5 transition-colors cursor-pointer pg-btn-tactile"
+                  className="py-1.5 px-1 sm:px-2 rounded-lg text-[10px] sm:text-xs font-mono flex items-center justify-center gap-1 sm:gap-1.5 min-w-0 transition-colors cursor-pointer pg-btn-tactile"
                   style={{
                     backgroundColor: active ? 'var(--pg-accent)' : 'transparent',
                     color: active ? '#0b0e13' : 'var(--pg-text-muted)',
@@ -894,10 +1054,10 @@ export function V3PlayView({
                   }}
                 >
                   <Icon className="w-3.5 h-3.5 shrink-0" />
-                  <span>{tab.shortLabel}</span>
+                  <span className="truncate">{tab.shortLabel}</span>
                   {tab.count !== null && tab.count > 0 && (
                     <span
-                      className="text-[10px] px-1.5 py-0.2 rounded-full font-bold"
+                      className="text-[10px] px-1 sm:px-1.5 py-0.2 rounded-full font-bold shrink-0"
                       style={{
                         backgroundColor: active ? 'rgba(0,0,0,0.2)' : 'rgba(255,255,255,0.09)',
                         color: active ? '#0b0e13' : 'var(--pg-text)',
@@ -914,10 +1074,10 @@ export function V3PlayView({
       </header>
 
       {/* MAIN CONTENT BODY */}
-      <main className="flex-1 w-full max-w-5xl mx-auto px-3 sm:px-5 py-4 pb-64">
+      <main className="flex-1 w-full max-w-5xl mx-auto px-3 sm:px-5 py-4 pb-64 min-w-0 overflow-x-hidden">
         {/* ================= PLAY TAB ================= */}
         {subTab === 'play' && (
-          <div className="space-y-4">
+          <div className="space-y-4 min-w-0">
             {claimedToast && (
               <div
                 className="rounded-lg border px-3 py-1.5 text-xs font-mono text-emerald-200 bg-emerald-500/15 border-emerald-400/50 pg-animate-delta-float"
@@ -927,79 +1087,137 @@ export function V3PlayView({
               </div>
             )}
 
-            {/* PUNCHY SCENE CARD */}
+            {/* V4 3D-SHADED DYNAMIC WORLD TRACKERS TRAY */}
+            <WorldTrackerWidgets
+              trackers={cartridge.trackers}
+              values={campaign.worldTrackers}
+              cleanCredits={campaign.player.credits}
+              dirtyCredits={campaign.dirtyCredits}
+              currencySymbol={currencySymbol}
+              canLaunderHere={canLaunderHere}
+              onQuickLaunder={() =>
+                handleCompileInput('Launder dirty cash through local front')
+              }
+            />
+
+            {/* LOCATION DIORAMA STAGE */}
             <section
-              className="rounded-2xl border p-4 space-y-3 pg-surface-card"
+              data-testid="v4-location-diorama"
+              className="rounded-2xl p-4 space-y-3.5 pg-bevel-stage relative overflow-hidden"
               style={{
-                backgroundColor: 'var(--pg-surface)',
-                borderColor: 'var(--pg-border)',
+                backgroundImage: genreAccent
+                  ? `radial-gradient(ellipse at top right, ${genreAccent.tint} 0%, transparent 62%)`
+                  : undefined,
               }}
             >
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
+              {/* Atmospheric Zone Header Banner */}
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span
-                      className="text-[10px] font-mono uppercase tracking-widest font-semibold"
-                      style={{ color: 'var(--pg-accent)' }}
+                      className="text-[10px] font-mono uppercase tracking-[0.16em] font-bold"
+                      style={{ color: genreAccent?.bar ?? 'var(--pg-accent)' }}
                     >
                       {currentNode.zone}
                     </span>
                     {campaign.player.ownedNodeIds.includes(currentNode.id) && (
-                      <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold">
+                      <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold">
+                        <Crown className="w-2.5 h-2.5" />
                         YOUR TURF
                       </span>
                     )}
+                    {campaign.player.activeSetup && (
+                      <span className="px-2 py-0.5 rounded-md border bg-cyan-500/20 text-cyan-200 border-cyan-400/50 text-[10px] font-mono font-bold">
+                        {campaign.player.activeSetup.label} +{campaign.player.activeSetup.bonus}%
+                      </span>
+                    )}
                   </div>
-                  <h2 className="font-sans text-lg sm:text-xl font-bold tracking-tight">
+                  <h2 className="font-sans text-lg sm:text-xl font-extrabold tracking-tight text-[var(--pg-text)]">
                     {currentNode.name}
                   </h2>
-                  <p className="text-xs sm:text-sm leading-relaxed" style={{ color: 'var(--pg-text-muted)' }}>
+                  <p
+                    className="text-xs sm:text-sm leading-relaxed"
+                    style={{ color: 'var(--pg-text-muted)' }}
+                  >
                     {currentNode.description}
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
-                  <span
-                    className="px-2 py-0.5 rounded-md border font-semibold"
+                {/* Tactile Security Shield Gauge + Controller Pill */}
+                <div className="flex flex-col sm:items-end gap-1.5 w-full sm:w-auto sm:shrink-0 min-w-0">
+                  <div
+                    className="rounded-xl border px-2.5 py-1.5 flex items-center gap-2.5 w-full sm:w-auto sm:min-w-[148px]"
                     style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
                   >
-                    Sec {currentNode.security}%
-                  </span>
+                    <Shield
+                      className={`w-4 h-4 shrink-0 ${
+                        currentNode.security >= 70
+                          ? 'text-rose-400'
+                          : currentNode.security >= 40
+                            ? 'text-amber-300'
+                            : 'text-emerald-400'
+                      }`}
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between text-[10px] font-mono">
+                        <span style={{ color: 'var(--pg-text-muted)' }}>Security</span>
+                        <span className="font-bold tabular-nums">{currentNode.security}%</span>
+                      </div>
+                      <div className="mt-1 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${currentNode.security}%`,
+                            backgroundColor:
+                              currentNode.security >= 70
+                                ? '#f43f5e'
+                                : currentNode.security >= 40
+                                  ? '#f59e0b'
+                                  : '#10b981',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
                   {currentNode.controllerFactionId && (
                     <span
-                      className="px-2 py-0.5 rounded-md border"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border text-[11px] font-mono"
                       style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
                     >
-                      {campaign.world.factions.find(
-                        (f) => f.id === currentNode.controllerFactionId
-                      )?.name ?? 'Controlled'}
-                    </span>
-                  )}
-                  {campaign.player.activeSetup && (
-                    <span className="px-2 py-0.5 rounded-md border bg-cyan-500/20 text-cyan-200 border-cyan-400/50 font-semibold">
-                      {campaign.player.activeSetup.label} +{campaign.player.activeSetup.bonus}%
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{
+                          backgroundColor:
+                            factionRingColorMap[currentNode.controllerFactionId] ?? '#94a3b8',
+                        }}
+                      />
+                      <span>
+                        {campaign.world.factions.find(
+                          (f) => f.id === currentNode.controllerFactionId
+                        )?.name ?? 'Controlled'}
+                      </span>
                     </span>
                   )}
                 </div>
               </div>
 
-              {/* Live Hazard Callout Banner (left accent bar) */}
+              {/* Pulsing Hazard Alert Strip */}
               {currentNode.hazard && (
                 <div
-                  className="flex items-center gap-2 px-3 py-2 rounded-lg border-l-4 bg-rose-500/12 border border-rose-500/35 text-xs text-rose-200 font-mono"
+                  className="flex items-center gap-2.5 px-3 py-2 rounded-xl border-l-4 bg-rose-500/14 border border-rose-500/40 text-xs text-rose-200 font-mono"
                   style={{ borderLeftColor: '#f43f5e' }}
                 >
-                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400 pg-danger-pulse" />
                   <span>{currentNode.hazard}</span>
                 </div>
               )}
 
-              {/* Color-Coded #affordance Pills */}
+              {/* Glossy Color-Coded #affordance Pills */}
               <div className="flex flex-wrap gap-1.5">
                 {currentNode.tags.map((tag) => (
                   <span
                     key={tag}
-                    className={`text-[10px] font-mono px-2 py-0.5 rounded-md border ${affordancePillColor(
+                    className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded-md border shadow-xs ${affordancePillColor(
                       tag
                     )}`}
                   >
@@ -1008,87 +1226,275 @@ export function V3PlayView({
                 ))}
               </div>
 
-              {/* Present Actors / Floor Items / Connected Exits */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1 text-xs">
+              {/* 3D-RINGED NPC MEDALLIONS ROW */}
+              <div className="space-y-2 pt-1">
                 <div
-                  className="rounded-xl border p-2.5 space-y-1.5"
-                  style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
+                  className="flex items-center justify-between gap-2 text-[10px] font-mono uppercase tracking-[0.14em]"
+                  style={{ color: 'var(--pg-text-muted)' }}
                 >
-                  <div
-                    className="text-[10px] font-mono uppercase tracking-wider"
-                    style={{ color: 'var(--pg-text-muted)' }}
-                  >
+                  <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                    <Users className="w-3.5 h-3.5 shrink-0" />
                     Present Here ({localActors.length})
-                  </div>
-                  {localActors.length === 0 ? (
-                    <div className="text-[11px] opacity-60 italic">No one in sight.</div>
-                  ) : (
-                    <div className="flex flex-wrap gap-1.5">
-                      {localActors.map((act) => (
-                        <button
-                          key={act.id}
-                          type="button"
-                          onClick={() => {
-                            sfx.playClick(1.08);
-                            setDraftInput((prev) =>
-                              prev.trim().length > 0
-                                ? `${prev.trim()} ${act.name}`
-                                : `Confront ${act.name}`
-                            );
-                          }}
-                          className="text-left text-[11px] px-2 py-1 rounded-lg border cursor-pointer pg-btn-tactile"
-                          style={{
-                            borderColor: campaign.player.crewActorIds.includes(act.id)
-                              ? 'rgba(34, 211, 238, 0.55)'
-                              : 'var(--pg-border)',
-                            backgroundColor: 'var(--pg-surface)',
-                          }}
-                          title={`${act.role} · Loyalty ${act.drives.loyalty} · Tap to reference`}
-                        >
-                          <span className="font-semibold">{act.name}</span>
-                          <span className="opacity-65"> · {act.role}</span>
-                        </button>
-                      ))}
-                    </div>
+                  </span>
+                  {localActors.length > 0 && (
+                    <span className="opacity-75 whitespace-nowrap">
+                      <span className="sm:hidden">Tap to act</span>
+                      <span className="hidden sm:inline">Tap medallion for quick actions</span>
+                    </span>
                   )}
                 </div>
 
+                {localActors.length === 0 ? (
+                  <div
+                    className="rounded-xl border px-3 py-2.5 text-xs italic"
+                    style={{
+                      backgroundColor: 'var(--pg-bg)',
+                      borderColor: 'var(--pg-border-subtle)',
+                      color: 'var(--pg-text-muted)',
+                    }}
+                  >
+                    No living actors in sight — clear to inspect, loot, or slip out.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                      {localActors.map((act) => {
+                        const isCrew = campaign.player.crewActorIds.includes(act.id);
+                        const isSelected = selectedActorId === act.id;
+                        const ringColor = isCrew
+                          ? '#22d3ee'
+                          : (act.factionId && factionRingColorMap[act.factionId]) || '#94a3b8';
+                        const initials = act.name
+                          .split(/\s+/)
+                          .slice(0, 2)
+                          .map((w) => w[0])
+                          .join('')
+                          .toUpperCase();
+                        const statusColor =
+                          act.status === 'CAPTIVE'
+                            ? '#f59e0b'
+                            : act.status === 'HIDING'
+                              ? '#38bdf8'
+                              : '#10b981';
+
+                        return (
+                          <button
+                            key={act.id}
+                            type="button"
+                            data-testid={`npc-medallion-${act.id}`}
+                            onClick={() => {
+                              sfx.playClick(1.08);
+                              setSelectedActorId((prev) => (prev === act.id ? null : act.id));
+                            }}
+                            className="pg-medallion text-left rounded-xl border p-2.5 flex items-center gap-2.5 cursor-pointer"
+                            style={{
+                              borderColor: isSelected
+                                ? 'var(--pg-accent)'
+                                : isCrew
+                                  ? 'rgba(34, 211, 238, 0.55)'
+                                  : 'var(--pg-border)',
+                            }}
+                          >
+                            {/* 3D Faction-Ringed Circular Medallion */}
+                            <div className="relative shrink-0">
+                              <div
+                                className="w-10 h-10 rounded-full flex items-center justify-center font-mono text-xs font-black text-slate-100 shadow-inner"
+                                style={{
+                                  border: `2.5px solid ${ringColor}`,
+                                  background:
+                                    'radial-gradient(circle at 30% 26%, #334155 0%, #111827 72%, #070a10 100%)',
+                                  boxShadow: `0 0 10px -2px ${ringColor}66`,
+                                }}
+                              >
+                                {initials}
+                              </div>
+                              <span
+                                className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[#0e131d]"
+                                style={{ backgroundColor: statusColor }}
+                                title={act.status}
+                              />
+                            </div>
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-bold text-[var(--pg-text)] truncate">
+                                  {act.name}
+                                </span>
+                                {isCrew && (
+                                  <span className="text-[9px] font-mono font-bold uppercase px-1 py-0.2 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-400/40 shrink-0">
+                                    CREW
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-[var(--pg-text-muted)] truncate">
+                                {act.profile?.epithet ? `${act.profile.epithet} · ` : ''}
+                                {act.role}
+                              </div>
+                              {(act.profile?.temperament || act.profile?.sensoryTell) && (
+                                <div className="mt-0.5 text-[10px] font-mono text-[var(--pg-text-muted)] opacity-85 truncate">
+                                  {act.profile?.temperament}
+                                  {act.profile?.sensoryTell ? ` · ${act.profile.sensoryTell}` : ''}
+                                </div>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Inline 1-Tap Quick-Action Strip for Selected NPC Medallion */}
+                    {selectedActorId && (() => {
+                      const targetActor = localActors.find((a) => a.id === selectedActorId);
+                      if (!targetActor) return null;
+                      const quickPrompts = [
+                        {
+                          label: 'Inspect',
+                          icon: Eye,
+                          prompt: `Observe ${targetActor.name} closely for clues or tells`,
+                          tone: 'border-sky-400/45 text-sky-200 bg-sky-500/12',
+                        },
+                        {
+                          label: 'Talk',
+                          icon: MessageSquare,
+                          prompt: `Speak with ${targetActor.name} and press for information`,
+                          tone: 'border-emerald-400/45 text-emerald-200 bg-emerald-500/12',
+                        },
+                        {
+                          label: 'Offer Deal',
+                          icon: Sparkles,
+                          prompt: `Offer ${targetActor.name} a mutually profitable deal`,
+                          tone: 'border-amber-400/45 text-amber-200 bg-amber-500/12',
+                        },
+                        {
+                          label: 'Coerce',
+                          icon: Crosshair,
+                          prompt: `Corner and pressure ${targetActor.name} to comply`,
+                          tone: 'border-orange-400/45 text-orange-200 bg-orange-500/12',
+                        },
+                        {
+                          label: 'Strike',
+                          icon: Swords,
+                          prompt: `Strike ${targetActor.name} before they can react`,
+                          tone: 'border-rose-400/50 text-rose-200 bg-rose-500/14',
+                        },
+                      ];
+                      return (
+                        <div
+                          data-testid="v4-npc-quickbar"
+                          className="rounded-xl border p-2.5 flex flex-wrap items-center justify-between gap-2 pg-animate-card-pop"
+                          style={{
+                            backgroundColor: 'var(--pg-bg)',
+                            borderColor: 'var(--pg-accent)',
+                          }}
+                        >
+                          <div className="text-[11px] font-mono text-[var(--pg-text)]">
+                            Targeting <strong>{targetActor.name}</strong>
+                            <span className="text-[var(--pg-text-muted)]">
+                              {' '}
+                              · Want: {targetActor.want}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {quickPrompts.map((qp) => {
+                              const Icon = qp.icon;
+                              return (
+                                <button
+                                  key={qp.label}
+                                  type="button"
+                                  onClick={() => {
+                                    setDraftInput(qp.prompt);
+                                    handleCompileInput(qp.prompt);
+                                    setSelectedActorId(null);
+                                  }}
+                                  className={`pg-btn-tactile inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-mono font-bold cursor-pointer whitespace-nowrap ${qp.tone}`}
+                                >
+                                  <Icon className="w-3 h-3" />
+                                  {qp.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+              </div>
+
+              {/* TACTILE FLOOR LOOT CARDS & BEVELED EXIT PORTALS */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1 text-xs">
+                {/* Floor Loot Cards */}
                 <div
-                  className="rounded-xl border p-2.5 space-y-1.5"
+                  className="rounded-xl border p-3 space-y-2"
                   style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
                 >
                   <div
-                    className="text-[10px] font-mono uppercase tracking-wider"
+                    className="text-[10px] font-mono uppercase tracking-[0.14em] flex items-center gap-1.5"
                     style={{ color: 'var(--pg-text-muted)' }}
                   >
-                    Visible Items ({floorAssets.length})
+                    <Package className="w-3.5 h-3.5" />
+                    Visible Items &amp; Clues ({floorAssets.length})
                   </div>
                   {floorAssets.length === 0 ? (
-                    <div className="text-[11px] opacity-60 italic">Nothing left unattended.</div>
+                    <div className="text-[11px] opacity-65 italic">
+                      Nothing left unattended on site.
+                    </div>
                   ) : (
-                    <div className="flex flex-col gap-1.5">
+                    <div className="space-y-1.5">
                       {floorAssets.map((asset) => {
                         const isStash = asset.name.endsWith("'s Stash");
+                        const leg = legalityBadgeStyle(asset.legality);
                         return (
                           <div
                             key={asset.id}
-                            className="flex items-center justify-between gap-1.5 text-[11px]"
+                            className="rounded-xl border p-2 flex items-center justify-between gap-2"
+                            style={{
+                              backgroundColor: 'var(--pg-surface)',
+                              borderColor:
+                                asset.legality === 'CONTRABAND'
+                                  ? 'rgba(244, 63, 94, 0.4)'
+                                  : isStash
+                                    ? 'rgba(245, 158, 11, 0.5)'
+                                    : 'var(--pg-border)',
+                            }}
                           >
-                            <span
-                              className={
-                                isStash ? 'text-amber-300 font-semibold truncate' : 'truncate'
-                              }
-                            >
-                              {isStash ? '★ ' : ''}
-                              {asset.name}
-                            </span>
+                            <div className="flex items-start gap-2 min-w-0">
+                              <div className="mt-0.5">{renderAssetIcon(asset.kind)}</div>
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`text-xs font-bold truncate ${
+                                      isStash ? 'text-amber-300' : 'text-[var(--pg-text)]'
+                                    }`}
+                                  >
+                                    {isStash ? '★ ' : ''}
+                                    {asset.name}
+                                  </span>
+                                  {asset.legality && (
+                                    <span
+                                      className={`text-[9px] font-mono uppercase px-1.5 py-0.2 rounded border ${leg.cls}`}
+                                    >
+                                      {leg.label}
+                                    </span>
+                                  )}
+                                </div>
+                                <div
+                                  className="text-[10px] font-mono truncate"
+                                  style={{ color: 'var(--pg-text-muted)' }}
+                                >
+                                  {asset.kind} · {formatCurrency(asset.value, currencySymbol)}
+                                  {asset.interactionNote ? ` · ${asset.interactionNote}` : ''}
+                                </div>
+                              </div>
+                            </div>
                             <button
                               type="button"
                               onClick={() => handlePickupAsset(asset.id, asset.name)}
-                              className="shrink-0 px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold cursor-pointer pg-btn-tactile"
+                              className="shrink-0 px-2.5 py-1 rounded-lg border text-[10px] font-mono font-bold cursor-pointer pg-btn-tactile whitespace-nowrap"
                               style={{
                                 borderColor: 'var(--pg-accent)',
                                 color: 'var(--pg-accent)',
+                                backgroundColor: 'rgba(255,255,255,0.03)',
                               }}
                             >
                               + Claim
@@ -1100,29 +1506,42 @@ export function V3PlayView({
                   )}
                 </div>
 
+                {/* Beveled Exit Portals */}
                 <div
-                  className="rounded-xl border p-2.5 space-y-1.5"
+                  className="rounded-xl border p-3 space-y-2"
                   style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
                 >
                   <div
-                    className="text-[10px] font-mono uppercase tracking-wider"
+                    className="text-[10px] font-mono uppercase tracking-[0.14em] flex items-center gap-1.5"
                     style={{ color: 'var(--pg-text-muted)' }}
                   >
-                    Connected Exits ({connectedExits.length})
+                    <Compass className="w-3.5 h-3.5" />
+                    Direct Exit Portals ({connectedExits.length})
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                     {connectedExits.map((ex) => (
                       <button
                         key={ex.id}
                         type="button"
                         onClick={() => handleCompileInput(`Slip quietly toward ${ex.name}`)}
-                        className="text-[11px] px-2 py-1 rounded-lg border cursor-pointer pg-btn-tactile"
-                        style={{
-                          backgroundColor: 'var(--pg-surface)',
-                          borderColor: 'var(--pg-border)',
-                        }}
+                        className="pg-medallion rounded-xl border px-2.5 py-2 text-left flex items-center justify-between gap-2 cursor-pointer"
+                        style={{ borderColor: 'var(--pg-border)' }}
                       >
-                        → {ex.name}
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[var(--pg-text)] truncate">
+                            {ex.name}
+                          </div>
+                          <div
+                            className="text-[10px] font-mono truncate"
+                            style={{ color: 'var(--pg-text-muted)' }}
+                          >
+                            {ex.zone} · Sec {ex.security}%
+                          </div>
+                        </div>
+                        <ArrowRight
+                          className="w-3.5 h-3.5 shrink-0"
+                          style={{ color: 'var(--pg-accent)' }}
+                        />
                       </button>
                     ))}
                   </div>
@@ -1136,6 +1555,7 @@ export function V3PlayView({
                 const isLatest = entryIdx === campaign.log.length - 1;
                 const isCritHit = entry.tier === 'CRITICAL_HIT';
                 const spineColor = turnSpineColor(entry);
+                const trackerDeltas = extractTrackerDeltas(entry.mutations, cartridge.trackers);
 
                 return (
                   <article
@@ -1160,7 +1580,7 @@ export function V3PlayView({
                       <div className="flex flex-wrap items-center gap-1.5">
                         {typeof entry.roll === 'number' && typeof entry.finalChance === 'number' && (
                           <span
-                            className={`px-2 py-0.5 rounded-md border font-bold ${outcomeBadgeStyle(
+                            className={`px-2 py-0.5 rounded-md border font-bold tabular-nums ${outcomeBadgeStyle(
                               entry.tier
                             )}`}
                           >
@@ -1170,7 +1590,7 @@ export function V3PlayView({
                         )}
                         {entry.vitalityDelta && (
                           <span
-                            className={`px-1.5 py-0.5 rounded-md border font-bold ${
+                            className={`px-1.5 py-0.5 rounded-md border font-bold tabular-nums ${
                               entry.vitalityDelta > 0
                                 ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
                                 : 'bg-rose-500/20 text-rose-300 border-rose-400/50'
@@ -1184,23 +1604,35 @@ export function V3PlayView({
                         )}
                         {entry.creditsDelta && (
                           <span
-                            className={`px-1.5 py-0.5 rounded-md border font-bold ${
+                            className={`px-1.5 py-0.5 rounded-md border font-bold tabular-nums ${
                               entry.creditsDelta > 0
                                 ? 'bg-amber-500/20 text-amber-300 border-amber-400/50'
                                 : 'bg-white/5 text-amber-200/80 border-white/10'
                             } ${isLatest ? 'pg-animate-delta-float' : ''}`}
                           >
                             {entry.creditsDelta > 0
-                              ? `+¢${entry.creditsDelta}`
-                              : `-¢${Math.abs(entry.creditsDelta)}`}
+                              ? `+${formatCurrency(entry.creditsDelta, currencySymbol)}`
+                              : formatCurrency(entry.creditsDelta, currencySymbol)}
                           </span>
                         )}
+                        {trackerDeltas.map((td, tIdx) => (
+                          <span
+                            key={tIdx}
+                            className={`px-1.5 py-0.5 rounded-md border font-bold tabular-nums ${
+                              td.positive
+                                ? 'bg-sky-500/15 text-sky-200 border-sky-400/45'
+                                : 'bg-violet-500/15 text-violet-200 border-violet-400/45'
+                            } ${isLatest ? 'pg-animate-delta-float' : ''}`}
+                          >
+                            {td.label} {td.delta}
+                          </span>
+                        ))}
                       </div>
                     </div>
 
                     {entry.playerInput && entry.kind !== 'SCENE' && (
                       <div
-                        className="text-sm font-sans font-medium italic"
+                        className="text-sm font-sans font-medium italic break-words"
                         style={{ color: 'var(--pg-text)' }}
                       >
                         “{entry.playerInput}”
@@ -1209,16 +1641,16 @@ export function V3PlayView({
 
                     <ul className="space-y-1 text-xs sm:text-sm leading-relaxed">
                       {entry.mutations.map((m, idx) => (
-                        <li key={idx} className="flex items-start gap-2">
+                        <li key={idx} className="flex items-start gap-2 min-w-0">
                           <span style={{ color: spineColor }}>▸</span>
-                          <span>{m}</span>
+                          <span className="break-words min-w-0">{m}</span>
                         </li>
                       ))}
                     </ul>
 
                     {entry.offscreenSummary && (
                       <div
-                        className="mt-2 ml-2 pl-3 py-1.5 border-l-2 rounded-r-md text-[11px] font-mono flex items-center gap-2"
+                        className="mt-2 ml-2 pl-3 py-1.5 border-l-2 rounded-r-md text-[11px] font-mono flex items-center gap-2 min-w-0"
                         style={{
                           borderLeftColor: 'var(--pg-accent)',
                           backgroundColor: 'var(--pg-bg)',
@@ -1229,11 +1661,36 @@ export function V3PlayView({
                           className="w-1.5 h-1.5 rounded-full shrink-0"
                           style={{ backgroundColor: 'var(--pg-accent)' }}
                         />
-                        <span>
+                        <span className="break-words min-w-0">
                           <strong style={{ color: 'var(--pg-text)' }}>Elsewhere:</strong>{' '}
                           {entry.offscreenSummary}
                         </span>
                       </div>
+                    )}
+
+                    {/* Dev-only collapsible 1-line Brain Trace (enabled ONLY via hidden Dev Console) */}
+                    {settings.showBrainTrace === true && (
+                      <details
+                        className="mt-1.5 rounded-lg border px-2.5 py-1 text-[10px] font-mono"
+                        style={{
+                          backgroundColor: 'var(--pg-bg)',
+                          borderColor: 'var(--pg-border-subtle)',
+                          color: 'var(--pg-text-muted)',
+                        }}
+                        data-testid="dev-turn-brain-trace"
+                      >
+                        <summary className="cursor-pointer select-none truncate">
+                          Brain Trace · {entry.kind}
+                          {entry.primitive ? `/${entry.primitive}` : ''} · T{entry.tick} ·{' '}
+                          {entry.nodeId}
+                        </summary>
+                        <div className="pt-1 opacity-85 break-all">
+                          turn={entry.turn} kind={entry.kind} primitive={entry.primitive ?? 'NONE'}{' '}
+                          roll={entry.roll ?? 'N/A'} target={entry.finalChance ?? 'N/A'}% tier=
+                          {entry.tier ?? 'N/A'} vitΔ={entry.vitalityDelta ?? 0} fundsΔ=
+                          {entry.creditsDelta ?? 0}
+                        </div>
+                      </details>
                     )}
                   </article>
                 );
@@ -1373,9 +1830,9 @@ export function V3PlayView({
           </div>
         )}
 
-        {/* ================= MAP TAB ================= */}
+        {/* ================= MAP TAB (V4 INTERACTIVE 3D SVG MAP) ================= */}
         {subTab === 'map' && (
-          <div className="space-y-4" data-testid="v3-map-view">
+          <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-sans text-base font-bold">
                 Living Territory Graph — {cartridge.title}
@@ -1385,148 +1842,123 @@ export function V3PlayView({
               </span>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {campaign.world.nodes.map((node) => {
-                const isHere = node.id === currentNode.id;
-                const isAdjacent = currentNode.connections.includes(node.id);
-                const isOwned = campaign.player.ownedNodeIds.includes(node.id);
-                const fac = campaign.world.factions.find((f) => f.id === node.controllerFactionId);
-                const actorsHere = campaign.world.actors.filter(
-                  (a) => a.alive && a.locationId === node.id
-                );
-                const itemsHere = campaign.world.assets.filter(
-                  (a) => a.locationId === node.id && a.ownerActorId === null
-                );
-
-                return (
-                  <div
-                    key={node.id}
-                    className="rounded-2xl border p-3.5 space-y-2 pg-surface-card"
-                    style={{
-                      backgroundColor: 'var(--pg-surface)',
-                      borderColor: isHere
-                        ? 'var(--pg-accent)'
-                        : isOwned
-                          ? 'rgba(16, 185, 129, 0.55)'
-                          : 'var(--pg-border)',
-                    }}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-sans font-bold text-sm">{node.name}</span>
-                          {isHere && (
-                            <span
-                              className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded font-bold"
-                              style={{ backgroundColor: 'var(--pg-accent)', color: '#0b0e13' }}
-                            >
-                              YOU
-                            </span>
-                          )}
-                          {isOwned && (
-                            <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                              OWNED
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] font-mono" style={{ color: 'var(--pg-text-muted)' }}>
-                          {node.zone} · {fac ? fac.name : 'Unclaimed'} · Sec {node.security}% · Wealth{' '}
-                          {node.wealth}
-                        </div>
-                      </div>
-
-                      {isAdjacent && campaign.status === 'ALIVE' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSubTab('play');
-                            handleCompileInput(`Slip quietly toward ${node.name}`);
-                          }}
-                          className="shrink-0 px-2.5 py-1 rounded-lg border text-[11px] font-mono font-semibold cursor-pointer pg-btn-tactile"
-                          style={{
-                            borderColor: 'var(--pg-accent)',
-                            color: 'var(--pg-accent)',
-                          }}
-                        >
-                          Move Here →
-                        </button>
-                      )}
-                    </div>
-
-                    {node.hazard && (
-                      <div className="text-[11px] font-mono text-rose-300">
-                        ⚠ {node.hazard}
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap gap-1">
-                      {node.tags.map((t) => (
-                        <span
-                          key={t}
-                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${affordancePillColor(
-                            t
-                          )}`}
-                        >
-                          #{t}
-                        </span>
-                      ))}
-                    </div>
-
-                    <div className="text-[11px] flex flex-wrap gap-3" style={{ color: 'var(--pg-text-muted)' }}>
-                      <span>Actors: {actorsHere.map((a) => a.name).join(', ') || 'None'}</span>
-                      {itemsHere.length > 0 && (
-                        <span className="text-amber-300">
-                          Loot: {itemsHere.map((i) => i.name).join(', ')}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+            <InteractiveNodeMap
+              world={campaign.world}
+              player={campaign.player}
+              deadLineage={campaign.deadLineage}
+              currencySymbol={currencySymbol}
+              campaignAlive={campaign.status === 'ALIVE'}
+              onTravelToNode={(nodeName) => {
+                setSubTab('play');
+                handleCompileInput(`Slip quietly toward ${nodeName}`);
+              }}
+            />
           </div>
         )}
 
         {/* ================= GEAR & OPS TAB ================= */}
         {subTab === 'ops' && (
           <div className="space-y-4" data-testid="v3-ops-view">
-            <section
-              className="rounded-2xl border p-4 space-y-3 pg-surface-card"
-              style={{ backgroundColor: 'var(--pg-surface)', borderColor: 'var(--pg-border)' }}
-            >
-              <div>
-                <h2 className="font-sans text-base font-bold">
-                  {campaign.player.name} · {campaign.player.archetype}
-                </h2>
-                <p className="text-xs font-mono" style={{ color: 'var(--pg-text-muted)' }}>
-                  Zoom Tier: {campaign.player.tier} · Crew: {crewMembers.length} · Territory:{' '}
-                  {campaign.player.ownedNodeIds.length} · Credits: ¢{campaign.player.credits}
-                </p>
+            <section className="rounded-2xl p-4 space-y-3.5 pg-bevel-stage">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="font-sans text-base sm:text-lg font-extrabold">
+                      {campaign.player.name}
+                    </h2>
+                    {campaign.alias && (
+                      <span className="text-xs font-mono px-2 py-0.5 rounded-md bg-white/5 border border-white/15 text-[var(--pg-text-muted)]">
+                        &ldquo;{campaign.alias}&rdquo;
+                      </span>
+                    )}
+                    <span
+                      className="text-[11px] font-mono font-bold uppercase px-2 py-0.5 rounded-md border"
+                      style={{
+                        borderColor: genreAccent?.bar ?? 'var(--pg-accent)',
+                        color: genreAccent?.bar ?? 'var(--pg-accent)',
+                      }}
+                    >
+                      {campaign.player.archetype}
+                    </span>
+                  </div>
+                  <p className="text-xs font-mono break-words" style={{ color: 'var(--pg-text-muted)' }}>
+                    Zoom Tier: {campaign.player.tier} · Crew: {crewMembers.length} · Territory:{' '}
+                    {campaign.player.ownedNodeIds.length} · Funds:{' '}
+                    {formatCurrency(campaign.player.credits, currencySymbol)}
+                    {typeof campaign.dirtyCredits === 'number' && campaign.dirtyCredits > 0
+                      ? ` · Dirty: ${formatCurrency(campaign.dirtyCredits, currencySymbol)}`
+                      : ''}
+                  </p>
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {campaign.backstory?.summary && (
+                <div
+                  className="rounded-xl border px-3 py-2 text-xs leading-relaxed italic"
+                  style={{
+                    backgroundColor: 'var(--pg-bg)',
+                    borderColor: 'var(--pg-border)',
+                    color: 'var(--pg-text-muted)',
+                  }}
+                >
+                  {campaign.backstory.summary}
+                </div>
+              )}
+
+              {/* 3D-Shaded Horizontal Skill Bars */}
+              <div className="grid grid-cols-1 sm:grid-cols-5 gap-2.5">
                 {(Object.entries(campaign.player.skills) as Array<[string, number]>).map(
-                  ([key, val]) => (
-                    <div
-                      key={key}
-                      className="rounded-xl border p-2.5 text-center font-mono"
-                      style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
-                    >
-                      <div className="text-[10px] uppercase" style={{ color: 'var(--pg-text-muted)' }}>
-                        {key}
+                  ([key, val]) => {
+                    const pct = Math.max(0, Math.min(100, val));
+                    const barColor =
+                      key === 'force'
+                        ? '#f43f5e'
+                        : key === 'stealth'
+                          ? '#38bdf8'
+                          : key === 'tech'
+                            ? '#a855f7'
+                            : key === 'social'
+                              ? '#f59e0b'
+                              : '#10b981';
+                    return (
+                      <div
+                        key={key}
+                        className="rounded-xl border p-2.5 font-mono space-y-1.5"
+                        style={{
+                          backgroundColor: 'var(--pg-bg)',
+                          borderColor: 'var(--pg-border)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span
+                            className="uppercase font-bold"
+                            style={{ color: 'var(--pg-text-muted)' }}
+                          >
+                            {key}
+                          </span>
+                          <span className="font-black tabular-nums text-[var(--pg-text)]">
+                            {val}%
+                          </span>
+                        </div>
+                        <div className="h-2 rounded-full bg-black/50 border border-white/10 overflow-hidden">
+                          <div
+                            className="h-full rounded-full transition-all duration-300"
+                            style={{
+                              width: `${pct}%`,
+                              background: `linear-gradient(90deg, ${barColor}99, ${barColor})`,
+                            }}
+                          />
+                        </div>
                       </div>
-                      <div className="text-sm font-bold">{val}%</div>
-                    </div>
-                  )
+                    );
+                  }
                 )}
               </div>
             </section>
 
-            <section
-              className="rounded-2xl border p-4 space-y-2.5 pg-surface-card"
-              style={{ backgroundColor: 'var(--pg-surface)', borderColor: 'var(--pg-border)' }}
-            >
-              <h3 className="font-sans text-sm font-bold">
+            <section className="rounded-2xl p-4 space-y-2.5 pg-bevel-stage">
+              <h3 className="font-sans text-sm font-bold flex items-center gap-2">
+                <Backpack className="w-4 h-4" style={{ color: 'var(--pg-accent)' }} />
                 Carried Gear &amp; Evidence ({campaign.player.inventory.length})
               </h3>
               {campaign.player.inventory.length === 0 ? (
@@ -1534,21 +1966,58 @@ export function V3PlayView({
                   Travel light — claim floor assets, steal faction ledgers, or recover fallen stashes.
                 </p>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {campaign.player.inventory.map((item) => (
-                    <div
-                      key={item.id}
-                      className="rounded-xl border p-2.5 text-xs flex items-center justify-between gap-2"
-                      style={{ backgroundColor: 'var(--pg-bg)', borderColor: 'var(--pg-border)' }}
-                    >
-                      <div>
-                        <div className="font-semibold">{item.name}</div>
-                        <div className="text-[10px] font-mono" style={{ color: 'var(--pg-text-muted)' }}>
-                          {item.kind} · Val ¢{item.value} · {item.tags.join(', ') || 'standard'}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {campaign.player.inventory.map((item) => {
+                    const leg = legalityBadgeStyle(item.legality);
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-xl border p-3 text-xs flex items-start gap-2.5"
+                        style={{
+                          backgroundColor: 'var(--pg-bg)',
+                          borderColor:
+                            item.legality === 'CONTRABAND'
+                              ? 'rgba(244, 63, 94, 0.4)'
+                              : 'var(--pg-border)',
+                        }}
+                      >
+                        <div className="mt-0.5">{renderAssetIcon(item.kind)}</div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="font-bold text-[var(--pg-text)] truncate">
+                              {item.name}
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {item.legality && (
+                                <span
+                                  className={`text-[9px] font-mono uppercase px-1.5 py-0.2 rounded border ${leg.cls}`}
+                                >
+                                  {leg.label}
+                                </span>
+                              )}
+                              <span className="font-mono font-bold text-amber-300 tabular-nums">
+                                {formatCurrency(item.value, currencySymbol)}
+                              </span>
+                            </div>
+                          </div>
+                          {item.interactionNote && (
+                            <div
+                              className="text-[11px] leading-snug"
+                              style={{ color: 'var(--pg-text-muted)' }}
+                            >
+                              {item.interactionNote}
+                            </div>
+                          )}
+                          <div
+                            className="text-[10px] font-mono"
+                            style={{ color: 'var(--pg-text-muted)' }}
+                          >
+                            {item.kind} · {item.tags.map((t) => `#${t}`).join(' ') || 'standard'}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -1644,7 +2113,7 @@ export function V3PlayView({
                 <span className="text-[11px] font-mono" style={{ color: 'var(--pg-text-muted)' }}>
                   {campaign.player.tier === 'EMPIRE'
                     ? 'Active Empire Authority'
-                    : 'Unlock: Own 3+ nodes, flip a Leader, OR ¢500 + 2 clues'}
+                    : `Unlock: Own 3+ nodes, flip a Leader, OR ${formatCurrency(500, currencySymbol)} + 2 clues`}
                 </span>
               </div>
 
@@ -1702,7 +2171,7 @@ export function V3PlayView({
                             color: '#fde68a',
                           }}
                         >
-                          {d.label} (¢{cost})
+                          {d.label} ({formatCurrency(cost, currencySymbol)})
                         </button>
                       );
                     })}
@@ -1747,13 +2216,13 @@ export function V3PlayView({
       {/* BOTTOM ACTION DOCK (zero backdrop-blur for mobile Chromium RAM safety) */}
       {subTab === 'play' && campaign.status === 'ALIVE' && (
         <div
-          className="fixed bottom-0 inset-x-0 z-30 border-t shadow-[0_-8px_28px_rgba(0,0,0,0.45)]"
+          className="fixed bottom-0 inset-x-0 z-30 w-full max-w-full overflow-x-hidden border-t shadow-[0_-8px_28px_rgba(0,0,0,0.45)]"
           style={{
             backgroundColor: 'var(--pg-surface)',
             borderColor: 'var(--pg-border)',
           }}
         >
-          <div className="max-w-5xl mx-auto px-3 sm:px-5 py-3">
+          <div className="w-full max-w-5xl mx-auto px-3 sm:px-5 py-3 min-w-0">
             {pendingContract ? (
               /* UPGRADED PRE-ROLL CONFIRMATION CARD */
               <div
@@ -2137,14 +2606,14 @@ export function V3PlayView({
                     e.preventDefault();
                     handleCompileInput(draftInput);
                   }}
-                  className="flex items-center gap-2"
+                  className="flex items-center gap-2 min-w-0"
                 >
                   <input
                     type="text"
                     value={draftInput}
                     onChange={(e) => setDraftInput(e.target.value)}
                     placeholder={`What does ${campaign.player.name} do in ${currentNode.name}?`}
-                    className="flex-1 rounded-xl border px-3.5 py-2.5 text-sm focus:outline-none"
+                    className="flex-1 min-w-0 rounded-xl border px-3 sm:px-3.5 py-2.5 text-sm focus:outline-none"
                     style={{
                       backgroundColor: 'var(--pg-bg)',
                       borderColor: 'var(--pg-border)',
@@ -2155,7 +2624,7 @@ export function V3PlayView({
                   <button
                     type="submit"
                     disabled={draftInput.trim().length === 0}
-                    className="px-4 py-2.5 rounded-xl font-sans text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40 pg-btn-tactile"
+                    className="shrink-0 px-3.5 sm:px-4 py-2.5 rounded-xl font-sans text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40 pg-btn-tactile"
                     style={{ backgroundColor: 'var(--pg-accent)', color: '#0b0e13' }}
                     data-testid="v3-compile-btn"
                   >

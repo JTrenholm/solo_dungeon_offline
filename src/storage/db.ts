@@ -11,8 +11,11 @@ import {
   normalizeStartingVitality,
 } from '../engine/scaleMigration';
 import { BUILT_IN_WORLDS } from '../worlds/builtInWorlds';
+import type { PreRollContract } from '../sim/actionCompiler';
+import type { V3CampaignState } from '../sim/v3Campaign';
 
 const BUILT_IN_WORLD_IDS = new Set<string>(BUILT_IN_WORLDS.map((w) => w.id));
+const ACTIVE_SESSION_STORAGE_KEY = 'pg_active_session';
 
 const DB_NAME = 'pocket-grimoire-db';
 const DB_VERSION = 1;
@@ -98,12 +101,41 @@ async function runTx<T>(
   });
 }
 
-// --- Campaigns (3 Save Slots) ---
+// --- Campaigns (3 Save Slots — shared cleanly between v2 & v3) ---
+
+export function isV3Campaign(raw: unknown): raw is V3CampaignState {
+  return Boolean(
+    raw &&
+      typeof raw === 'object' &&
+      (raw as { version?: unknown }).version === 3
+  );
+}
 
 export async function getAllCampaigns(): Promise<CampaignState[]> {
   try {
-    const items = await runTx<CampaignState[]>(STORES.campaigns, 'readonly', (s) => s.getAll());
-    return items.sort((a, b) => a.slotId - b.slotId);
+    const items = await runTx<Array<CampaignState | V3CampaignState>>(
+      STORES.campaigns,
+      'readonly',
+      (s) => s.getAll()
+    );
+    return items
+      .filter((item): item is CampaignState => !isV3Campaign(item))
+      .sort((a, b) => a.slotId - b.slotId);
+  } catch {
+    return [];
+  }
+}
+
+export async function getAllV3Campaigns(): Promise<V3CampaignState[]> {
+  try {
+    const items = await runTx<Array<CampaignState | V3CampaignState>>(
+      STORES.campaigns,
+      'readonly',
+      (s) => s.getAll()
+    );
+    return items
+      .filter((item): item is V3CampaignState => isV3Campaign(item))
+      .sort((a, b) => a.slotId - b.slotId);
   } catch {
     return [];
   }
@@ -111,7 +143,27 @@ export async function getAllCampaigns(): Promise<CampaignState[]> {
 
 export async function getCampaign(slotId: 1 | 2 | 3): Promise<CampaignState | undefined> {
   try {
-    return await runTx<CampaignState | undefined>(STORES.campaigns, 'readonly', (s) => s.get(slotId));
+    const item = await runTx<CampaignState | V3CampaignState | undefined>(
+      STORES.campaigns,
+      'readonly',
+      (s) => s.get(slotId)
+    );
+    if (!item || isV3Campaign(item)) return undefined;
+    return item;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function getV3Campaign(slotId: 1 | 2 | 3): Promise<V3CampaignState | undefined> {
+  try {
+    const item = await runTx<CampaignState | V3CampaignState | undefined>(
+      STORES.campaigns,
+      'readonly',
+      (s) => s.get(slotId)
+    );
+    if (!item || !isV3Campaign(item)) return undefined;
+    return item;
   } catch {
     return undefined;
   }
@@ -122,8 +174,67 @@ export async function saveCampaign(campaign: CampaignState): Promise<void> {
   await runTx(STORES.campaigns, 'readwrite', (s) => s.put(payload));
 }
 
+export async function saveV3Campaign(campaign: V3CampaignState): Promise<void> {
+  const payload: V3CampaignState = { ...campaign, version: 3, updatedAt: Date.now() };
+  await runTx(STORES.campaigns, 'readwrite', (s) => s.put(payload));
+}
+
 export async function deleteCampaign(slotId: 1 | 2 | 3): Promise<void> {
   await runTx(STORES.campaigns, 'readwrite', (s) => s.delete(slotId));
+}
+
+// --- Zero-Reset Mobile Session Resume (`pg_active_session`) ---
+
+export interface ActiveSessionRecord {
+  activeSlotId: 1 | 2 | 3 | null;
+  version: 2 | 3;
+  activeSubTab: string;
+  draftInput: string;
+  pendingContract: PreRollContract | null;
+  updatedAt: number;
+}
+
+export function loadActiveSession(): ActiveSessionRecord | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ActiveSessionRecord>;
+    const slot = parsed.activeSlotId;
+    if (slot !== 1 && slot !== 2 && slot !== 3) return null;
+    const version = parsed.version === 3 ? 3 : 2;
+    return {
+      activeSlotId: slot,
+      version,
+      activeSubTab: typeof parsed.activeSubTab === 'string' ? parsed.activeSubTab : 'play',
+      draftInput: typeof parsed.draftInput === 'string' ? parsed.draftInput : '',
+      pendingContract: parsed.pendingContract ?? null,
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveActiveSession(record: ActiveSessionRecord): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(
+      ACTIVE_SESSION_STORAGE_KEY,
+      JSON.stringify({ ...record, updatedAt: Date.now() })
+    );
+  } catch {
+    // Ignore quota/private-mode storage errors
+  }
+}
+
+export function clearActiveSession(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 // --- Reusable Character Roster ---

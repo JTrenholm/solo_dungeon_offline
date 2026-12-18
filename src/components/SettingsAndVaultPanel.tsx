@@ -5,6 +5,7 @@ import {
   Cpu,
   Download,
   FileJson,
+  FlaskConical,
   Smartphone,
   Trash2,
   Upload,
@@ -34,6 +35,7 @@ import {
   type VaultAssetKind,
 } from '../storage/importers';
 import { isBuiltInWorldId } from '../storage/db';
+import { SimLabModal } from './SimLabModal';
 
 export const PALETTE_OPTIONS: Array<{
   id: PaletteId;
@@ -112,6 +114,7 @@ export const SettingsAndVaultPanel: React.FC<SettingsAndVaultPanelProps> = ({
   const [pasteJson, setPasteJson] = useState('');
   const [vaultFeedback, setVaultFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [confirmDeleteWorldId, setConfirmDeleteWorldId] = useState<string | null>(null);
+  const [simLabOpen, setSimLabOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const deletableCustomWorlds = customWorlds.filter((w) => !isBuiltInWorldId(w.id));
@@ -1054,6 +1057,40 @@ export const SettingsAndVaultPanel: React.FC<SettingsAndVaultPanelProps> = ({
           )}
         </section>
       )}
+
+      {/* 6. Pocket Grimoire v3 Simulation Core Lab (Standalone Alpha Inspector) */}
+      <section className="pt-4 border-t" style={{ borderColor: 'var(--pg-border-subtle)' }}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="text-xs font-semibold flex items-center gap-1.5">
+              <FlaskConical className="w-3.5 h-3.5" style={{ color: 'var(--pg-accent)' }} />
+              v3 Simulation Core Lab
+            </h3>
+            <p className="text-[11px] mt-0.5" style={{ color: 'var(--pg-text-muted)' }}>
+              Inspect deterministic 50-tick world history, Utility AI conspiracies, and clue provenance.
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="open-v3-sim-lab-btn"
+            onClick={() => {
+              sfx.playClick(1.08);
+              setSimLabOpen(true);
+            }}
+            className="min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            style={{
+              backgroundColor: 'var(--pg-bg)',
+              borderColor: 'var(--pg-accent)',
+              color: 'var(--pg-accent)',
+            }}
+          >
+            <FlaskConical className="w-3.5 h-3.5" />
+            <span>Open v3 Sim Lab (Alpha)</span>
+          </button>
+        </div>
+      </section>
+
+      <SimLabModal open={simLabOpen} onClose={() => setSimLabOpen(false)} />
     </div>
   );
 };
